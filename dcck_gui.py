@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 import queue
+import subprocess
 import traceback
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
@@ -52,6 +53,7 @@ class Kit:
         self.projbox.bind('<<ComboboxSelected>>', lambda e: self.reload())
         ttk.Button(top, text='New Project...', command=self.new_project).pack(side='left', padx=2)
         ttk.Button(top, text='Open Folder', command=self.open_project).pack(side='left', padx=2)
+        ttk.Button(top, text='Fishing...', command=self.fishing).pack(side='left', padx=(12, 2))
         ttk.Button(top, text='▶ Test in Game', command=self.test).pack(side='right', padx=2)
         ttk.Button(top, text='Refresh base data', command=self.refresh_base).pack(side='right', padx=2)
 
@@ -182,6 +184,11 @@ class Kit:
     def refresh_base(self):
         self.log('Exporting the original data from the built game...')
         self.bg(self.kit.refresh_base)
+
+    def fishing(self):
+        # The fishing editor (fish, spots, rods, lures, prizes): its own window, fishkit.py.
+        pyw = os.path.join(os.path.dirname(sys.executable), 'pythonw.exe')
+        subprocess.Popen([pyw if os.path.isfile(pyw) else sys.executable, os.path.join(HERE, 'fishkit.py')], cwd=HERE)
 
     def test(self):
         p = self.project()
