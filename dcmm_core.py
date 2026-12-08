@@ -136,6 +136,16 @@ class Mod:
         return sorted(os.path.join(self.patch_dir, f) for f in os.listdir(self.patch_dir)
                       if f.lower().endswith(('.patch', '.diff')))
 
+    def compat_patches(self, enabled):
+        """[(other mod, patch file)] from patches/with/<other mod>/: changes that only make sense when that mod is on
+        too. They go on after every mod's own patches, so the load order between the two does not matter."""
+        root = os.path.join(self.patch_dir, 'with')
+        if not os.path.isdir(root):
+            return []
+        return [(o, os.path.join(root, o, f)) for o in sorted(os.listdir(root))
+                if o in enabled and os.path.isdir(os.path.join(root, o))
+                for f in sorted(os.listdir(os.path.join(root, o))) if f.lower().endswith(('.patch', '.diff'))]
+
     def source_files(self):
         return walk_files(self.source_dir) if os.path.isdir(self.source_dir) else []
 
@@ -168,6 +178,8 @@ class Mod:
             files += [os.path.join(self.lang_dir, r) for r in self.lang_files()]
         if code:
             files += self.patch_files() + [os.path.join(self.source_dir, r) for r in self.source_files()]
+            with_dir = os.path.join(self.patch_dir, 'with')
+            files += [os.path.join(with_dir, r) for r in (walk_files(with_dir) if os.path.isdir(with_dir) else [])]
         for p in files:
             st = os.stat(p)
             parts.append(f'{p}|{st.st_size}|{st.st_mtime_ns}')
@@ -651,33 +663,14 @@ class Manager:
                     os.makedirs(os.path.dirname(dst), exist_ok=True)
                     shutil.copyfile(os.path.join(m.source_dir, rel), dst)  # a new mtime, so it rebuilds
                 for pf in m.patch_files():
-                    with open(pf, encoding='utf-8', errors='surrogateescape') as f:
-                        parsed = parse_patch(f.read())
-                    if not parsed:
-                        raise PatchError(f'{m.name}: {os.path.basename(pf)} has no changes in it')
-                    for old, new, hunks in parsed:
-                        o, n = strip_prefix(old), strip_prefix(new)
-                        rel = n or o
-                        self._remember(rel)
-                        p = self._src(rel)
-                        label = f'{m.name} / {os.path.basename(pf)} / {rel}'
-                        if n is None:                         # deleted file
-                            if os.path.isfile(p):
-                                os.remove(p)
-                            continue
-                        if o is None:
-                            text = ''
-                        else:
-                            if not os.path.isfile(p):
-                                raise PatchError(f'{label}: file not found in the source')
-                            with open(p, encoding='utf-8', errors='surrogateescape', newline='') as f:
-                                text = f.read()
-                        out = apply_hunks(text, hunks, label)
-                        os.makedirs(os.path.dirname(p), exist_ok=True)
-                        with open(p, 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
-                            f.write(out)
+                    self._apply_patch_file(m, pf)
                 if m.has_code:
                     self.log(f'  {m.name}: applied')
+            enabled = {m.id for m in self.enabled_mods()}
+            for m in self.enabled_mods():
+                for other, pf in m.compat_patches(enabled):
+                    self._apply_patch_file(m, pf)
+                    self.log(f'  {m.name}: with {other}: {os.path.basename(pf)} applied')
         except Exception:
             self.log('Undoing partial changes...')
             self.restore_source()
@@ -688,6 +681,33 @@ class Manager:
         self.save()
         self._snapshot()
         return True
+
+    def _apply_patch_file(self, m, pf):
+        with open(pf, encoding='utf-8', errors='surrogateescape') as f:
+            parsed = parse_patch(f.read())
+        if not parsed:
+            raise PatchError(f'{m.name}: {os.path.basename(pf)} has no changes in it')
+        for old, new, hunks in parsed:
+            o, n = strip_prefix(old), strip_prefix(new)
+            rel = n or o
+            self._remember(rel)
+            p = self._src(rel)
+            label = f'{m.name} / {os.path.basename(pf)} / {rel}'
+            if n is None:                         # deleted file
+                if os.path.isfile(p):
+                    os.remove(p)
+                continue
+            if o is None:
+                text = ''
+            else:
+                if not os.path.isfile(p):
+                    raise PatchError(f'{label}: file not found in the source')
+                with open(p, encoding='utf-8', errors='surrogateescape', newline='') as f:
+                    text = f.read()
+            out = apply_hunks(text, hunks, label)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
+                f.write(out)
 
     def _snapshot(self):
         """The source with no code mod, kept so the Mod Manager can tell your own edits apart (modkit)."""

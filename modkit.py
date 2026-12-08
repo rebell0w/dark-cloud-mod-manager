@@ -359,6 +359,19 @@ def check_mod(mgr, mod):
                 core.apply_hunks(text, hunks, f'patches/{name} / {rel}')
             except core.PatchError as e:
                 report(ERROR, f'{e} - against the original source')
+    with_dir = os.path.join(mod.patch_dir, 'with')
+    installed = {m.id for m in mgr.mods()}
+    for other, pf in mod.compat_patches(set(os.listdir(with_dir)) if os.path.isdir(with_dir) else set()):
+        name = f'patches/with/{other}/{os.path.basename(pf)}'
+        try:
+            parsed = core.parse_patch(core.read_text(pf))
+        except core.PatchError as e:
+            report(ERROR, f'{name}: {e}')
+            continue
+        if not parsed:
+            report(ERROR, f'{name}: has no changes in it')
+        elif other not in installed:
+            report(INFO, f'{name}: the mod "{other}" is not installed, so it is skipped')
     for rel in mod.source_files():
         if clean_source(mgr, rel) is not None:
             report(INFO, f'source/{rel} replaces a whole game file: other mods\' patches to it will not apply')
@@ -479,18 +492,26 @@ def clean_source_from_disk(mgr, rel):
 def _expected(mgr, rel):
     """The file as the Mod Manager last left it: the original plus the enabled code mods, from their own files."""
     text = clean_source(mgr, rel)
-    for m in mgr.enabled_mods():
+    mods = mgr.enabled_mods()
+    enabled = {m.id for m in mods}
+
+    def put(text, pf):
+        with open(pf, encoding='utf-8', errors='surrogateescape') as f:
+            for old, new, hunks in core.parse_patch(f.read()):
+                o, n = core.strip_prefix(old), core.strip_prefix(new)
+                if (n or o) == rel:
+                    text = None if n is None else core.apply_hunks('' if o is None else (text or ''), hunks, rel)
+        return text
+    for m in mods:
         if rel in m.source_files():
             with open(os.path.join(m.source_dir, *rel.split('/')), encoding='utf-8', errors='surrogateescape',
                       newline='') as f:
                 text = f.read()
         for pf in m.patch_files():
-            with open(pf, encoding='utf-8', errors='surrogateescape') as f:
-                for old, new, hunks in core.parse_patch(f.read()):
-                    o, n = core.strip_prefix(old), core.strip_prefix(new)
-                    if (n or o) != rel:
-                        continue
-                    text = None if n is None else core.apply_hunks('' if o is None else (text or ''), hunks, rel)
+            text = put(text, pf)
+    for m in mods:  # compatibility patches go on last, as apply_code puts them
+        for _, pf in m.compat_patches(enabled):
+            text = put(text, pf)
     return text
 
 

@@ -1,0 +1,11 @@
+{
+  "chronicle": {
+    "repo": "https://github.com/TheMoonPeople/Chronicle.git",
+    "commit": "9418a5506e2a08e7739aa68d70841df6bc516201"
+  },
+  "kazarov": {
+    "repo": "https://github.com/TheMoonPeople/Kazarov.git",
+    "commit": "b619d1aaed05e850257b2fcebc49bda3fcdb7cec"
+  },
+  "patch": "chronicle-base.patch"
+}
