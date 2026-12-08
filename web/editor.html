@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Dark Cloud Creation Kit - World Editor</title>
+<style>
+  :root { --bg:#1e2024; --panel:#272a30; --panel2:#30343b; --line:#3d424b; --text:#d9dde3; --dim:#8b93a0;
+          --accent:#e0a84a; --good:#6cc28a; --bad:#e46b6b; --blue:#6ea8e6; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--text); font:13px/1.35 "Segoe UI",system-ui,sans-serif; overflow:hidden; }
+  #app { display:grid; height:100%; grid-template-rows:44px 1fr 110px; grid-template-columns:200px 1fr 300px;
+         grid-template-areas:"top top top" "left view right" "left log right"; }
+  #top { grid-area:top; display:flex; align-items:center; gap:8px; padding:0 10px; background:var(--panel); border-bottom:1px solid var(--line); }
+  #top .title { font-weight:600; color:var(--accent); margin-right:8px; white-space:nowrap; }
+  select,input,button { font:inherit; color:var(--text); background:var(--panel2); border:1px solid var(--line); border-radius:4px; padding:4px 8px; }
+  input[type=number] { width:56px; }
+  button { cursor:pointer; } button:hover { border-color:var(--accent); }
+  button.primary { background:#3a3220; border-color:#7a6230; }
+  button.go { background:#203a2a; border-color:#2f7a4a; }
+  button:disabled { opacity:.45; cursor:default; }
+  .sep { width:1px; height:24px; background:var(--line); margin:0 4px; }
+  #left { grid-area:left; background:var(--panel); border-right:1px solid var(--line); padding:8px; overflow:auto; }
+  #right { grid-area:right; background:var(--panel); border-left:1px solid var(--line); padding:10px; overflow:auto; }
+  h3 { margin:6px 0 6px; font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:var(--dim); font-weight:600; }
+  .tool { display:flex; align-items:center; gap:8px; width:100%; text-align:left; margin:2px 0; padding:6px 8px; background:transparent; border:1px solid transparent; }
+  .tool .sw { width:14px; height:14px; border-radius:3px; flex:none; }
+  .tool kbd { margin-left:auto; color:var(--dim); font-size:11px; }
+  .tool.on { background:var(--panel2); border-color:var(--accent); }
+  #view { grid-area:view; position:relative; }
+  #view canvas { display:block; width:100%; height:100%; }
+  #hud { position:absolute; left:10px; top:8px; color:var(--dim); font-size:12px; pointer-events:none; text-shadow:0 1px 2px #000; }
+  #banner { position:absolute; left:50%; top:10px; transform:translateX(-50%); background:#3a3220; border:1px solid #7a6230; padding:6px 12px; border-radius:6px; display:none; }
+  #log { grid-area:log; background:#17191c; border-top:1px solid var(--line); padding:6px 10px; overflow:auto; font:12px Consolas,monospace; color:#aeb6c2; }
+  .kv { display:grid; grid-template-columns:90px 1fr; gap:3px 8px; }
+  .kv div:nth-child(odd) { color:var(--dim); }
+  .prob { color:var(--bad); margin:3px 0; }
+  .ok { color:var(--good); }
+  .help { color:var(--dim); margin-top:8px; }
+  .row { display:flex; gap:6px; align-items:center; margin:4px 0; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "/static/three.module.min.js", "three/addons/": "/static/addons/" } }
+</script>
+</head>
+<body>
+<div id="app">
+  <div id="top">
+    <span class="title">World Editor</span>
+    <a href="/towns" style="color:var(--blue,#6ea8e6);text-decoration:none;white-space:nowrap" title="Move, turn, resize or hide furniture and buildings">Towns &amp; Interiors ↗</a>
+    <div class="sep"></div>
+    <label>Project</label><select id="project"></select>
+    <button id="newproj" title="Make a new mod project">New…</button>
+    <div class="sep"></div>
+    <label>Dungeon</label><select id="dungeon"></select>
+    <label>Floor</label><input id="floorno" type="number" min="0" max="99" value="1">
+    <label>Look</label><select id="style"></select>
+    <div class="sep"></div>
+    <select id="capture"><option value="">Open a floor you played…</option></select>
+    <button id="newfloor">Clear</button>
+    <div style="flex:1"></div>
+    <button id="viewbtn" title="T">Top view</button>
+    <button id="save" class="primary" title="Ctrl+S">Save</button>
+    <button id="test" class="go">▶ Test in Game</button>
+  </div>
+
+  <div id="left">
+    <h3>Object Window</h3>
+    <div id="tools"></div>
+    <h3 style="margin-top:14px">View</h3>
+    <label class="row"><input type="checkbox" id="showModels" checked> Game models</label>
+    <label class="row"><input type="checkbox" id="showOverlay" checked> Cell colours</label>
+    <label class="row"><input type="checkbox" id="showGrid" checked> Grid</label>
+    <div class="help">Right-drag: orbit · Middle-drag: pan · Wheel: zoom<br>Ctrl+Z undo · Ctrl+S save</div>
+  </div>
+
+  <div id="view"><div id="hud"></div><div id="banner"></div></div>
+
+  <div id="right">
+    <h3>Floor</h3>
+    <div class="row"><input id="fname" placeholder="Name this floor" style="width:100%"></div>
+    <div id="status"></div>
+    <h3 style="margin-top:12px">Cell</h3>
+    <div id="cellinfo" class="kv"></div>
+    <h3 style="margin-top:12px">Tool</h3>
+    <div id="toolhelp" class="help"></div>
+  </div>
+
+  <div id="log"></div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const N = 20, CELL = 160;
+const FLAGS = {ROOM:1, CORRIDOR:2, DOOR:4, SPRING:8, DIVWALL:16, DIVDOOR:32, PILLAR:64, IN:128, OUT:256, URA:512};
+const TOOLS = [
+  ['select','Inspect','#8b93a0','Hover or click a cell to see what is there.'],
+  ['room','Room','#c9a46a','Drag a rectangle to make a room (2×2 or bigger). Rooms need a one-cell gap between them.'],
+  ['corridor','Corridor','#6ea8e6','Paint corridors cell by cell. Where a corridor touches a room wall, a door opens automatically.'],
+  ['door','Door','#e0c070','Click a room wall (not a corner) to open a door in it.'],
+  ['stair_in','Stairs: way in','#6cc28a','Where the party arrives. Put it on an empty cell right next to a corridor - it faces the corridor.'],
+  ['stair_out','Stairs: way out','#e46b6b','The exit that needs the gate key. Empty cell next to a corridor.'],
+  ['spring','Healing spring','#57d0e0','Goes on the top (north) wall of a room.'],
+  ['pillar','Pillar','#a0a0a0','Goes inside a room, away from the walls.'],
+  ['backdoor','Back-floor door','#b183e6','Optional: the way into the back floor, on a room\'s top wall. Leave it out and the game picks one.'],
+  ['erase','Eraser','#e46b6b','Click a room to remove it, or erase a corridor, stairs or object.'],
+];
+const $ = id => document.getElementById(id);
+const S = { project:'', dungeon:0, floorNo:1, style:'a', floor:null, parts:null, problems:[], tool:'room',
+            partset:null, dirty:false, mtime:0, undo:[], partNames:{}, top:false, hover:null };
+
+// ---------------------------------------------------------------- server
+async function get(path, q={}) {
+  const r = await fetch(path + '?' + new URLSearchParams(q)); const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText); return j;
+}
+async function post(path, body) {
+  const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText); return j;
+}
+function log(s) { const d = document.createElement('div'); d.textContent = s; $('log').appendChild(d); $('log').scrollTop = 1e9; }
+function fail(e) { log('⚠ ' + e.message); }
+
+// ---------------------------------------------------------------- three.js
+const view = $('view');
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+view.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x14161a);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x404050, 2.2));
+const sun = new THREE.DirectionalLight(0xfff2dd, 1.4); sun.position.set(1, 2, 0.6); scene.add(sun);
+const center = new THREE.Vector3(CELL * 9.5, 0, CELL * 9.5);
+const persp = new THREE.PerspectiveCamera(50, 1, 5, 20000);
+persp.position.set(center.x + 300, 2600, center.z + 2900);
+const ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, -10000, 10000);
+let camera = persp;
+const controls = new OrbitControls(persp, renderer.domElement);
+controls.target.copy(center);
+controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.ROTATE };
+controls.update();
+const grid = new THREE.GridHelper(CELL * N, N, 0x59606b, 0x3a3f47);
+grid.position.set(center.x, 0.5, center.z); scene.add(grid);
+const floorGroup = new THREE.Group(); scene.add(floorGroup);
+const overlayGroup = new THREE.Group(); scene.add(overlayGroup);
+const ghost = new THREE.Mesh(new THREE.BoxGeometry(CELL, 6, CELL), new THREE.MeshBasicMaterial({color:0xe0a84a, transparent:true, opacity:.35, depthWrite:false}));
+ghost.visible = false; scene.add(ghost);
+const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+
+function resize() {
+  const w = view.clientWidth, h = view.clientHeight;
+  renderer.setSize(w, h, false);
+  persp.aspect = w / h; persp.updateProjectionMatrix();
+  const half = CELL * N * 0.58, a = w / h;
+  ortho.left = -half * a; ortho.right = half * a; ortho.top = half; ortho.bottom = -half; ortho.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(view); resize();
+
+function setTop(on) {
+  S.top = on;
+  camera = on ? ortho : persp;
+  if (on) { ortho.position.set(center.x, 5000, center.z); ortho.up.set(0, 0, -1); ortho.lookAt(center); }
+  controls.object = camera; controls.enableRotate = !on; controls.target.copy(center); controls.update();
+  $('viewbtn').textContent = on ? '3D view' : 'Top view';
+}
+
+// The world here is the game's own (x = column, z = row, so north is -z and the top view matches the
+// in-game minimap) with y turned up. The converted glTF models have y and z flipped from the game's,
+// so each is mirrored back in z. A part turns by the game's QuarterTurnAngle: -90° per quarter, 3 = -1.
+const cellPos = (c, r) => new THREE.Vector3(c * CELL, 0, r * CELL);
+function modelTurn(direction, frameTurn) { let t = direction + frameTurn; if (t > 3) t -= 3; return t; }
+function turnAngle(t) { if (t === 3) t = -1; return -Math.PI / 2 * t; }
+
+const loader = new GLTFLoader();
+const modelCache = new Map();
+function loadModel(url) {
+  if (!modelCache.has(url)) {
+    modelCache.set(url, new Promise(res => loader.load(url, g => {
+      g.scene.traverse(o => { if (o.isMesh) {
+        const mats = Array.isArray(o.material) ? o.material : [o.material];
+        for (const m of mats) { m.transparent = false; m.alphaTest = 0.35; m.depthWrite = true; m.side = THREE.DoubleSide; }
+      }});
+      res(g.scene);
+    }, undefined, () => res(null))));
+  }
+  return modelCache.get(url);
+}
+
+const missingMat = new THREE.MeshLambertMaterial({color:0x803030});
+let built = [];           // per cell: {key, obj}
+async function rebuildModels() {
+  if (!S.parts) return;
+  const show = $('showModels').checked;
+  floorGroup.visible = show;
+  for (let i = 0; i < N * N; i++) {
+    const [part, dir] = S.parts[i];
+    const key = S.partset ? `${S.partset.name}:${part}:${dir}` : 'none';
+    if (built[i] && built[i].key === key) continue;
+    if (built[i]) floorGroup.remove(built[i].obj);
+    const g = new THREE.Group(); built[i] = {key, obj:g}; floorGroup.add(g);
+    if (part < 0 || !S.partset) continue;
+    const c = i % N, r = Math.floor(i / N), base = cellPos(c, r);
+    const frames = S.partset.parts[part];
+    if (!frames || !frames.length) {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(CELL * .8, 20, CELL * .8), missingMat); m.position.copy(base); g.add(m); continue;
+    }
+    for (const fr of frames) {
+      if (!fr.url) continue;
+      loadModel(fr.url).then(src => {
+        if (!src || built[i].obj !== g) return;
+        const o = src.clone(true);
+        o.scale.set(1, 1, -1);
+        o.position.set(base.x + fr.x, base.y - fr.y, base.z + fr.z);
+        o.rotation.y = turnAngle(modelTurn(dir, fr.turn));
+        g.add(o);
+      });
+    }
+  }
+}
+
+const overlayMats = {};
+function overlayColor(cell) {
+  const f = cell[1];
+  if (f & FLAGS.IN) return 0x6cc28a; if (f & FLAGS.OUT) return 0xe46b6b; if (f & FLAGS.SPRING) return 0x57d0e0;
+  if (f & FLAGS.URA) return 0xb183e6; if (f & FLAGS.PILLAR) return 0xa0a0a0; if (f & FLAGS.DOOR) return 0xe0c070;
+  if (f & FLAGS.CORRIDOR) return 0x6ea8e6; if (f & FLAGS.ROOM) return 0xc9a46a; return null;
+}
+const overlayGeo = new THREE.PlaneGeometry(CELL * .92, CELL * .92).rotateX(-Math.PI / 2);
+function rebuildOverlay() {
+  overlayGroup.clear();
+  overlayGroup.visible = $('showOverlay').checked;
+  if (!S.floor) return;
+  S.floor.cells.forEach((cell, i) => {
+    const col = overlayColor(cell); if (col === null) return;
+    const mat = overlayMats[col] ||= new THREE.MeshBasicMaterial({color:col, transparent:true, opacity:S.top ? .55 : .28, depthWrite:false});
+    mat.opacity = $('showModels').checked ? (S.top ? .45 : .22) : .8;
+    const m = new THREE.Mesh(overlayGeo, mat); m.position.copy(cellPos(i % N, Math.floor(i / N))); m.position.y = 2; overlayGroup.add(m);
+  });
+}
+
+function animate() { requestAnimationFrame(animate); controls.update(); renderer.render(scene, camera); }
+animate();
+
+// ---------------------------------------------------------------- floor state
+function apply(res, dirty) {
+  S.floor = res.floor; S.parts = res.parts; S.problems = res.problems || [];
+  if (dirty !== undefined) S.dirty = dirty;
+  $('fname').value = S.floor.name || '';
+  rebuildModels(); rebuildOverlay(); showStatus(); showCell();
+  if (res.msg && !['corridor','room added','door','stairs placed','spring','pillar','erased','cleared','room removed','back-floor entrance'].includes(res.msg)) log(res.msg);
+}
+function showStatus() {
+  const p = S.problems;
+  $('status').innerHTML = (S.dirty ? '<div style="color:var(--accent)">Unsaved changes</div>' : '') +
+    (p.length ? p.map(x => `<div class="prob">• ${x}</div>`).join('') : '<div class="ok">✔ Ready to play</div>') +
+    `<div class="help">${S.floor.rooms.length} room(s)</div>`;
+  $('save').disabled = !S.project;
+}
+function showCell() {
+  const h = S.hover; if (!h || !S.floor) { $('cellinfo').innerHTML = ''; return; }
+  const i = h.c + h.r * N, cell = S.floor.cells[i], [part, dir] = S.parts[i];
+  const flags = Object.entries(FLAGS).filter(([k, v]) => cell[1] & v).map(([k]) => k.toLowerCase()).join(', ') || 'empty';
+  const rooms = []; for (let b = 0; b < 15; b++) if (cell[3] >> b & 1) rooms.push(b + 1);
+  const model = part >= 0 && S.partset && S.partset.parts[part] ? S.partset.parts[part].map(f => f.model.replace('.mds','')).join(', ') : '-';
+  $('cellinfo').innerHTML = `<div>Cell</div><div>${h.c}, ${h.r}</div><div>Holds</div><div>${flags}</div>` +
+    `<div>Part</div><div>${part >= 0 ? (S.partNames[part] || 'part ' + part) + ' (#' + part + ')' : '-'}</div>` +
+    `<div>Facing</div><div>${['N','E','S','W'][dir] || dir}</div><div>Room</div><div>${rooms.join(', ') || '-'}</div><div>Model</div><div>${model}</div>`;
+}
+function pushUndo() { S.undo.push(JSON.stringify(S.floor)); if (S.undo.length > 100) S.undo.shift(); }
+
+async function loadPartset() {
+  try { S.partset = await get('/api/partset', {dungeon:S.dungeon, style:S.style}); built = []; floorGroup.clear(); rebuildModels(); }
+  catch (e) { S.partset = null; fail(e); }
+}
+async function loadFloor() {
+  try {
+    const res = await get('/api/floor', {project:S.project, dungeon:S.dungeon, floor:S.floorNo});
+    S.mtime = res.mtime; S.undo = []; apply(res, false);
+    if (res.floor.style && res.floor.style !== S.style) { S.style = res.floor.style; $('style').value = S.style; await loadPartset(); }
+    log(res.saved ? `Opened ${S.project}: ${$('dungeon').selectedOptions[0].text} floor ${S.floorNo}` : `New floor ${S.floorNo} - nothing saved here yet`);
+  } catch (e) { fail(e); }
+}
+
+// ---------------------------------------------------------------- picking + tools
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+function cellAt(ev) {
+  const r = renderer.domElement.getBoundingClientRect();
+  ndc.set((ev.clientX - r.left) / r.width * 2 - 1, -(ev.clientY - r.top) / r.height * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  const p = new THREE.Vector3(); if (!ray.ray.intersectPlane(groundPlane, p)) return null;
+  const c = Math.round(p.x / CELL), rr = Math.round(p.z / CELL);
+  return (c >= 0 && c < N && rr >= 0 && rr < N) ? {c, r:rr} : null;
+}
+let drag = null, queue = Promise.resolve();
+function paintCells(cells) {
+  queue = queue.then(async () => {
+    try { const res = await post('/api/paint', {floor:S.floor, tool:S.tool, cells:cells.map(x => [x.c, x.r])}); apply(res, true); }
+    catch (e) { fail(e); }
+  });
+}
+renderer.domElement.addEventListener('contextmenu', e => e.preventDefault());
+renderer.domElement.addEventListener('pointerdown', ev => {
+  if (ev.button !== 0 || !S.floor) return;
+  const h = cellAt(ev); if (!h) return;
+  if (!S.project) { log('Make or pick a project first (top left).'); return; }
+  if (S.tool === 'select') { S.hover = h; showCell(); return; }
+  pushUndo();
+  if (S.tool === 'room') { drag = {start:h, end:h}; updateGhost(); return; }
+  drag = {seen:new Set([h.c + ',' + h.r])};
+  paintCells([h]);
+});
+renderer.domElement.addEventListener('pointermove', ev => {
+  const h = cellAt(ev); S.hover = h; showCell();
+  $('hud').textContent = h ? `cell ${h.c}, ${h.r}` : '';
+  if (!drag) { ghost.visible = !!h && S.tool !== 'select'; if (h) { ghost.scale.set(1,1,1); ghost.position.copy(cellPos(h.c, h.r)); } return; }
+  if (!h) return;
+  if (S.tool === 'room') { drag.end = h; updateGhost(); return; }
+  if (['corridor','erase'].includes(S.tool)) {
+    const k = h.c + ',' + h.r; if (!drag.seen.has(k)) { drag.seen.add(k); paintCells([h]); }
+  }
+});
+window.addEventListener('pointerup', async ev => {
+  if (!drag) return;
+  const d = drag; drag = null;
+  if (S.tool === 'room' && d.start) {
+    const x = Math.min(d.start.c, d.end.c), y = Math.min(d.start.r, d.end.r);
+    const w = Math.abs(d.start.c - d.end.c) + 1, h = Math.abs(d.start.r - d.end.r) + 1;
+    ghost.scale.set(1,1,1);
+    queue = queue.then(async () => { try { const res = await post('/api/room', {floor:S.floor, x, y, w, h}); apply(res, true); if (res.msg !== 'room added') S.undo.pop(); } catch (e) { fail(e); } });
+  }
+});
+function updateGhost() {
+  const a = drag.start, b = drag.end;
+  const x0 = Math.min(a.c, b.c), x1 = Math.max(a.c, b.c), y0 = Math.min(a.r, b.r), y1 = Math.max(a.r, b.r);
+  ghost.visible = true; ghost.scale.set(x1 - x0 + 1, 1, y1 - y0 + 1);
+  ghost.position.set((x0 + x1) / 2 * CELL, 0, (y0 + y1) / 2 * CELL);
+}
+
+function buildTools() {
+  TOOLS.forEach(([id, label, color, help], k) => {
+    const b = document.createElement('button'); b.className = 'tool'; b.dataset.tool = id;
+    b.innerHTML = `<span class="sw" style="background:${color}"></span>${label}<kbd>${k < 9 ? k + 1 : 0}</kbd>`;
+    b.onclick = () => setTool(id); $('tools').appendChild(b);
+  });
+}
+function setTool(id) {
+  S.tool = id;
+  document.querySelectorAll('.tool').forEach(b => b.classList.toggle('on', b.dataset.tool === id));
+  $('toolhelp').textContent = TOOLS.find(t => t[0] === id)[3];
+}
+
+// ---------------------------------------------------------------- top bar
+async function refreshState(selectProject) {
+  const st = await get('/api/state');
+  S.partNames = st.part_names;
+  const ps = $('project'); const cur = selectProject || S.project;
+  ps.innerHTML = st.projects.length ? '' : '<option value="">(make a project →)</option>';
+  for (const p of st.projects) ps.add(new Option(p, p));
+  if (cur && st.projects.includes(cur)) ps.value = cur;
+  S.project = ps.value;
+  const cs = $('capture'); const keep = cs.value;
+  cs.length = 1; for (const c of st.captures) cs.add(new Option(c.label, c.file));
+  cs.value = keep;
+  if (!st.data_ok) log('Game data not found - run Setup_Chronicle.bat first.');
+  return st;
+}
+async function save() {
+  if (!S.project || !S.floor) return;
+  S.floor.name = $('fname').value; S.floor.style = S.style; S.floor.dungeon = S.dungeon; S.floor.floor = S.floorNo;
+  try { const r = await post('/api/save', {project:S.project, floor:S.floor}); S.mtime = r.mtime; S.dirty = false; showStatus();
+        log(`Saved to ${S.project}` + (r.problems.length ? ' - but the game will build this floor at random until the problems are fixed.' : '.')); }
+  catch (e) { fail(e); }
+}
+
+$('project').onchange = () => { S.project = $('project').value; loadFloor(); };
+$('newproj').onclick = async () => {
+  const name = prompt('Name your mod project (e.g. "My Dungeons"):'); if (!name) return;
+  try { const r = await post('/api/newproject', {name}); await refreshState(r.project); loadFloor(); } catch (e) { fail(e); }
+};
+$('dungeon').onchange = async () => {
+  S.dungeon = +$('dungeon').value;
+  const st = await get('/api/styles', {dungeon:S.dungeon}); $('style').innerHTML = ''; for (const s of st.styles) $('style').add(new Option(s.toUpperCase(), s));
+  S.style = st.styles[0]; await loadPartset(); loadFloor();
+};
+$('floorno').onchange = () => { S.floorNo = +$('floorno').value; loadFloor(); };
+$('style').onchange = () => { S.style = $('style').value; if (S.floor) { S.floor.style = S.style; S.dirty = true; } loadPartset(); };
+$('capture').onchange = async () => {
+  const file = $('capture').value; if (!file) return;
+  try {
+    const res = await get('/api/capture', {file});
+    S.dungeon = res.floor.dungeon; $('dungeon').value = S.dungeon; S.floorNo = res.floor.floor; $('floorno').value = S.floorNo;
+    const st = await get('/api/styles', {dungeon:S.dungeon}); $('style').innerHTML = ''; for (const s of st.styles) $('style').add(new Option(s.toUpperCase(), s));
+    S.style = $('style').value; await loadPartset();
+    pushUndo(); apply(res, true); log('Opened the floor as the game built it. Edit it, then Save to make it yours.');
+  } catch (e) { fail(e); }
+  $('capture').value = '';
+};
+$('newfloor').onclick = async () => { if (!S.floor || !confirm('Clear this floor?')) return; pushUndo();
+  apply(await post('/api/analyse', {floor:{...S.floor, rooms:[], cells:Array.from({length:400}, () => [-1,0,0,0])}}), true); };
+$('viewbtn').onclick = () => { setTop(!S.top); rebuildOverlay(); };
+$('save').onclick = save;
+$('test').onclick = async () => {
+  if (!S.project) return log('Make a project first.');
+  if (S.dirty) await save();
+  try { await post('/api/test', {project:S.project, dungeon:S.dungeon}); log('Starting the game… at the floor select, pick floor ' + S.floorNo + '.'); } catch (e) { fail(e); }
+};
+$('fname').oninput = () => { if (S.floor) { S.floor.name = $('fname').value; S.dirty = true; } };
+for (const id of ['showModels','showOverlay','showGrid']) $(id).onchange = () => { grid.visible = $('showGrid').checked; rebuildModels(); rebuildOverlay(); };
+window.addEventListener('keydown', async e => {
+  if (e.target.tagName === 'INPUT') return;
+  if (e.ctrlKey && e.key === 's') { e.preventDefault(); save(); return; }
+  if (e.ctrlKey && e.key === 'z') { e.preventDefault(); const prev = S.undo.pop(); if (prev) apply(await post('/api/analyse', {floor:JSON.parse(prev)}), true); return; }
+  if (e.key === 't' || e.key === 'T') { setTop(!S.top); rebuildOverlay(); return; }
+  const n = '1234567890'.indexOf(e.key); if (n >= 0 && TOOLS[n]) setTool(TOOLS[n][0]);
+});
+window.addEventListener('beforeunload', e => { if (S.dirty) { e.preventDefault(); e.returnValue = ''; } });
+
+// live link: edits made from outside (Claude via the inbox, dcck.py, another window) appear here
+let logNext = null;
+setInterval(async () => {
+  try {
+    await get('/api/ping');
+    const lg = await get('/api/log', {since: logNext ?? 1e12});
+    if (logNext !== null) for (const line of lg.lines) log(line);
+    logNext = lg.next;
+    if (!S.project) return;
+    const r = await get('/api/mtime', {project:S.project, dungeon:S.dungeon, floor:S.floorNo});
+    if (r.mtime && r.mtime !== S.mtime) {
+      if (!S.dirty) { log('Floor changed outside the editor - reloaded.'); loadFloor(); }
+      else { $('banner').style.display = 'block'; $('banner').innerHTML = 'This floor was changed outside the editor. <button id="reload">Reload</button>';
+             $('reload').onclick = () => { $('banner').style.display = 'none'; loadFloor(); }; S.mtime = r.mtime; }
+    }
+  } catch (e) {}
+}, 1500);
+
+window.dcck = { S, persp, controls, setTop, loadFloor };   // for scripted checks
+// ---------------------------------------------------------------- start
+buildTools(); setTool('room');
+const st = await refreshState();
+st.dungeons.forEach((d, i) => $('dungeon').add(new Option(d, i)));
+await $('dungeon').onchange();
+log('Welcome! Pick a project, then draw rooms and corridors. Right-drag to look around.');
+</script>
+</body>
+</html>

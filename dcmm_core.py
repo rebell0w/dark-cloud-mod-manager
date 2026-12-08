@@ -1,0 +1,935 @@
+"""Dark Cloud Mod Manager - core logic (no GUI).
+
+Mods live in <mods>/<ModName>/ and can contain:
+  mod.json   optional: {"name", "version", "author", "description"}
+  data/      CONTENT: files laid out like the game's data folder (e.g. data/dun/pack/maindat.pac).
+             They replace or add game files. Nothing in your real data folder is touched: the
+             manager builds port/run/data_modded out of hard links plus the mod files.
+  patches/   CODE: unified diffs (*.patch / *.diff) against the Chronicle source tree.
+  source/    CODE: whole files copied over the Chronicle source tree (same relative paths).
+
+Lower in the load order wins when two mods replace the same file.
+Code changes are always undone from backups before the enabled set is applied again, so the
+source tree only ever holds the original plus the mods that are currently enabled.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import zipfile
+
+CONFIG = 'windows-x64-release'
+
+# Settings tab's Dev Tools section: the mod that gives the game its test options, and the dungeons
+# (by number, as the game counts them) with how many floors each has (MaxFloorTbl).
+DEV_TOOLS = 'Dev Tools'
+DUNGEONS = (('Divine Beast Cave', 15), ('Wise Owl Forest', 17), ('Shipwreck', 18),
+            ('Sun and Moon Temple', 18), ('Moon Sea', 15), ('Gallery of Time', 25))
+
+
+def sha1(path):
+    h = hashlib.sha1()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_text(path):
+    """A source file's text exactly as stored (None if missing); writes back byte for byte."""
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding='utf-8', errors='surrogateescape', newline='') as f:
+        return f.read()
+
+
+def norm(rel):
+    return rel.replace('\\', '/').strip('/')
+
+
+def walk_files(root):
+    """Relative '/'-separated paths of every file under root."""
+    out = []
+    for d, _, files in os.walk(root):
+        for f in files:
+            out.append(norm(os.path.relpath(os.path.join(d, f), root)))
+    return sorted(out)
+
+
+# ---------------------------------------------------------------- mods
+
+def _same_file(a, b):
+    """Whether a is b (a hard link to it), or a copy of it with the same size and time."""
+    try:
+        if os.path.samefile(a, b):
+            return True
+        sa, sb = os.stat(a), os.stat(b)
+        return sa.st_size == sb.st_size and sa.st_mtime_ns == sb.st_mtime_ns
+    except OSError:
+        return False
+
+
+def _link_over(src, dst):
+    """Puts src at dst (a hard link, else a copy) in one step, so a game reading dst never finds it missing."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + '.dcmm-new'
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    try:
+        os.link(src, tmp)
+    except OSError:
+        shutil.copy2(src, tmp)
+    for attempt in range(10):           # the game may have dst open for a moment
+        try:
+            os.replace(tmp, dst)
+            return
+        except PermissionError:
+            if attempt == 9:
+                os.remove(tmp)
+                raise
+            time.sleep(0.1)
+
+
+class Mod:
+    def __init__(self, folder):
+        self.folder = folder
+        self.id = os.path.basename(folder)
+        meta = {}
+        mj = os.path.join(folder, 'mod.json')
+        if os.path.isfile(mj):
+            try:
+                with open(mj, encoding='utf-8-sig') as f:
+                    meta = json.load(f)
+            except Exception as e:
+                meta = {'description': f'(mod.json could not be read: {e})'}
+        self.name = meta.get('name') or self.id
+        self.version = str(meta.get('version', ''))
+        self.author = meta.get('author', '')
+        self.description = meta.get('description', '')
+        self.data_dir = os.path.join(folder, 'data')
+        self.patch_dir = os.path.join(folder, 'patches')
+        self.source_dir = os.path.join(folder, 'source')
+        self.pack_dir = os.path.join(folder, 'datapack')   # gameplay tables (items, weapons...) - Creation Kit
+        self.lang_dir = os.path.join(folder, 'lang')       # changed game text, per language - Creation Kit
+
+    def data_files(self):
+        return walk_files(self.data_dir) if os.path.isdir(self.data_dir) else []
+
+    def content(self):
+        """(path in the game's data, file in the mod) of each data file. A script's source <path>.stb.dcs stands for
+        <path>.stb (the manager compiles it, dcscript.py); <path>.stb.messages goes with it."""
+        out = []
+        for rel in self.data_files():
+            low = rel.lower()
+            if low.endswith('.stb.messages'):
+                continue
+            out.append((rel[:-4] if low.endswith('.stb.dcs') else rel, os.path.join(self.data_dir, rel)))
+        return out
+
+    def patch_files(self):
+        if not os.path.isdir(self.patch_dir):
+            return []
+        return sorted(os.path.join(self.patch_dir, f) for f in os.listdir(self.patch_dir)
+                      if f.lower().endswith(('.patch', '.diff')))
+
+    def source_files(self):
+        return walk_files(self.source_dir) if os.path.isdir(self.source_dir) else []
+
+    def pack_files(self):
+        return walk_files(self.pack_dir) if os.path.isdir(self.pack_dir) else []
+
+    def lang_files(self):
+        return [f for f in walk_files(self.lang_dir) if f.endswith('.json') and '/' not in f] \
+            if os.path.isdir(self.lang_dir) else []
+
+    @property
+    def has_content(self):
+        return bool(self.data_files() or self.pack_files() or self.lang_files())
+
+    @property
+    def has_code(self):
+        return bool(self.patch_files() or self.source_files())
+
+    @property
+    def kind(self):
+        k = [n for n, v in (('Content', self.has_content), ('Code', self.has_code)) if v]
+        return ' + '.join(k) if k else 'Empty'
+
+    def signature(self, content=True, code=True):
+        parts = []
+        files = []
+        if content:
+            files += [os.path.join(self.data_dir, r) for r in self.data_files()]
+            files += [os.path.join(self.pack_dir, r) for r in self.pack_files()]
+            files += [os.path.join(self.lang_dir, r) for r in self.lang_files()]
+        if code:
+            files += self.patch_files() + [os.path.join(self.source_dir, r) for r in self.source_files()]
+        for p in files:
+            st = os.stat(p)
+            parts.append(f'{p}|{st.st_size}|{st.st_mtime_ns}')
+        return parts
+
+
+# ---------------------------------------------------------------- unified diff
+
+class PatchError(Exception):
+    pass
+
+
+def parse_patch(text):
+    """-> list of (old_path, new_path, hunks); hunk = (old_start, [(tag, line)])."""
+    files = []
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        if lines[i].startswith('--- ') and i + 1 < len(lines) and lines[i + 1].startswith('+++ '):
+            old = lines[i][4:].split('\t')[0].strip()
+            new = lines[i + 1][4:].split('\t')[0].strip()
+            i += 2
+            hunks = []
+            while i < len(lines) and lines[i].startswith('@@'):
+                m = re.match(r'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@', lines[i])
+                if not m:
+                    raise PatchError(f'bad hunk header: {lines[i]}')
+                old_n = int(m.group(2)) if m.group(2) is not None else 1
+                new_n = int(m.group(4)) if m.group(4) is not None else 1
+                start = int(m.group(1))
+                i += 1
+                body = []
+                o = n = 0
+                while i < len(lines) and (o < old_n or n < new_n):
+                    l = lines[i]
+                    if l.startswith('\\'):
+                        i += 1
+                        continue
+                    tag, s = (l[:1], l[1:]) if l else (' ', '')
+                    if tag == ' ':
+                        o += 1; n += 1
+                    elif tag == '-':
+                        o += 1
+                    elif tag == '+':
+                        n += 1
+                    else:
+                        raise PatchError(f'bad line in hunk: {l!r}')
+                    body.append((tag, s))
+                    i += 1
+                while i < len(lines) and lines[i].startswith('\\'):
+                    i += 1
+                hunks.append((start, body))
+            files.append((old, new, hunks))
+        else:
+            i += 1
+    return files
+
+
+def strip_prefix(p):
+    if p == '/dev/null':
+        return None
+    p = norm(p)
+    if p.startswith(('a/', 'b/')):
+        p = p[2:]
+    return p
+
+
+def apply_hunks(text, hunks, label):
+    """Apply hunks to text (any line endings). Searches near the stated line if code moved."""
+    eol = '\r\n' if '\r\n' in text else '\n'
+    had_final_eol = text.endswith(('\n', '\r'))
+    lines = text.splitlines()
+    offset = 0
+    for start, body in hunks:
+        old = [s for t, s in body if t in ' -']
+        new = [s for t, s in body if t in ' +']
+        want = max(0, start - 1 + offset) if old else max(0, start + offset)
+
+        def match(at):
+            if at < 0 or at + len(old) > len(lines):
+                return False
+            return all(lines[at + k].rstrip() == old[k].rstrip() for k in range(len(old)))
+
+        at = None
+        for d in range(0, len(lines) + 1):
+            for cand in (want - d, want + d) if d else (want,):
+                if match(cand):
+                    at = cand
+                    break
+            if at is not None:
+                break
+        if at is None:
+            raise PatchError(f'{label}: hunk at line {start} does not match (the code it changes has moved or changed)')
+        lines[at:at + len(old)] = new
+        offset += (at - (start - 1 if old else start)) + len(new) - len(old)
+    out = eol.join(lines)
+    if lines and (had_final_eol or not text):
+        out += eol
+    return out
+
+
+# ---------------------------------------------------------------- manager
+
+class Manager:
+    def __init__(self, home, log=print):
+        self.home = home                       # folder that holds dcmm.py
+        self.log = log
+        self.settings_path = os.path.join(home, 'settings.json')
+        self.state_path = os.path.join(home, 'state.json')
+        self.pristine = os.path.join(home, '.backup_source')
+        self.applied = os.path.join(home, '.applied_source')  # touched files as the last apply left them
+        root = os.path.dirname(home)
+        self.settings = {
+            'chronicle': os.path.join(root, 'Chronicle'),
+            'mods': os.path.join(root, 'mods'),
+            'iso': r'F:\Emulators\Playstation\ISOs\Dark Cloud (USA).iso',
+            'pcsx2_patches': r'F:\Documents\PCSX2\patches',
+            'pcsx2_gamesettings': r'F:\Documents\PCSX2\gamesettings\SCUS-97111_A5C05C78.ini',
+            'pcsx2_crc': 'A5C05C78',
+            'coop_helper': r'D:\Games\PCSX2\DarkCloudCoop\coop_helper.bat',
+            'launch_args': '',
+        }
+        self.settings.update(self._load(self.settings_path, {}))
+        self.state = {'order': [], 'enabled': [], 'touched': {}, 'code_sig': None, 'content_sig': None,
+                      'lang_owned': []}
+        self.state.update(self._load(self.state_path, {}))
+        os.makedirs(self.settings['mods'], exist_ok=True)
+
+    # -- persistence
+    @staticmethod
+    def _load(path, default):
+        try:
+            with open(path, encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            return default
+
+    def reload_state(self):
+        """Pick up changes another window (Mod Manager / Creation Kit) saved."""
+        self.state.update(self._load(self.state_path, {}))
+
+    def save(self):
+        for path, obj in ((self.settings_path, self.settings), (self.state_path, self.state)):
+            tmp = path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(obj, f, indent=2)
+            os.replace(tmp, path)
+
+    # -- paths
+    @property
+    def chronicle(self):
+        return self.settings['chronicle']
+
+    @property
+    def run_dir(self):
+        return os.path.join(self.chronicle, 'port', 'run')
+
+    @property
+    def base_data(self):
+        return os.path.join(self.run_dir, 'data')
+
+    @property
+    def modded_data(self):
+        return os.path.join(self.run_dir, 'data_modded')
+
+    @property
+    def exe(self):
+        return os.path.join(self.chronicle, 'port', 'build', CONFIG, 'darkcloud.exe')
+
+    # -- mod list
+    def mods(self):
+        root = self.settings['mods']
+        found = {}
+        for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+            p = os.path.join(root, name)
+            if os.path.isdir(p) and not name.startswith(('.', '_')):
+                found[name] = Mod(p)
+        order = [m for m in self.state['order'] if m in found]
+        order += [m for m in found if m not in order]
+        self.state['order'] = order
+        self.state['enabled'] = [m for m in self.state['enabled'] if m in found]
+        return [found[m] for m in order]
+
+    def enabled_mods(self):
+        en = set(self.state['enabled'])
+        return [m for m in self.mods() if m.id in en]
+
+    def set_enabled(self, mod_id, on):
+        self.reload_state()
+        en = self.state['enabled']
+        if on and mod_id not in en:
+            en.append(mod_id)
+        if not on and mod_id in en:
+            en.remove(mod_id)
+        self.save()
+
+    def move(self, mod_id, delta):
+        self.reload_state()
+        self.mods()
+        o = self.state['order']
+        i = o.index(mod_id)
+        j = max(0, min(len(o) - 1, i + delta))
+        o.insert(j, o.pop(i))
+        self.save()
+
+    def conflicts(self):
+        """{mod_id: [(relpath, winner_id)]} for files several enabled mods replace."""
+        owners = {}
+        for m in self.enabled_mods():
+            for r in m.data_files():
+                owners.setdefault(r.lower(), []).append(m.id)
+            for r in m.source_files():
+                owners.setdefault('source:' + r.lower(), []).append(m.id)
+            for r in m.pack_files():
+                owners.setdefault('datapack:' + r.lower(), []).append(m.id)
+        out = {}
+        for r, ids in owners.items():
+            if len(ids) > 1:
+                for i in ids:
+                    out.setdefault(i, []).append((r, ids[-1]))
+        return out
+
+    def new_mod(self, name):
+        safe = re.sub(r'[<>:"/\\|?*]', '_', name).strip() or 'New Mod'
+        p = os.path.join(self.settings['mods'], safe)
+        if os.path.exists(p):
+            raise FileExistsError(f'a mod folder called "{safe}" already exists')
+        for sub in ('data', 'patches', 'source'):
+            os.makedirs(os.path.join(p, sub))
+        with open(os.path.join(p, 'mod.json'), 'w', encoding='utf-8') as f:
+            json.dump({'name': name, 'version': '1.0', 'author': '', 'description': 'What this mod does.',
+                       'requires': [], 'load_after': [], 'incompatible': []}, f, indent=2)
+        return p
+
+    def install_zip(self, zpath):
+        with zipfile.ZipFile(zpath) as z:
+            names = [n for n in z.namelist() if not n.endswith('/')]
+            tops = {n.split('/')[0] for n in z.namelist()}
+            strip = len(tops) == 1 and all('/' in n for n in names) and \
+                not {n.split('/')[0] for n in names} & {'data', 'patches', 'source', 'mod.json'}
+            base = next(iter(tops)) if strip else os.path.splitext(os.path.basename(zpath))[0]
+            dest = os.path.join(self.settings['mods'], base)
+            if os.path.exists(dest):
+                raise FileExistsError(f'"{base}" is already installed - remove it first')
+            for n in names:
+                rel = n.split('/', 1)[1] if strip else n
+                target = os.path.normpath(os.path.join(dest, rel))
+                if not target.startswith(os.path.normpath(dest) + os.sep):
+                    raise PatchError(f'unsafe path in zip: {n}')
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with z.open(n) as src, open(target, 'wb') as dst:
+                    shutil.copyfileobj(src, dst)
+        return base
+
+    # -- content
+    def content_signature(self):
+        return [m.id for m in self.enabled_mods()] + \
+            [s for m in self.enabled_mods() for s in m.signature(code=False)]
+
+    def deploy_packs(self):
+        """Creation Kit output: datapacks beside the data folder, merged text in save/lang."""
+        root = os.path.join(self.run_dir, 'datapacks')
+        cfg = os.path.join(root, 'datapacks.json')
+        order = []
+        if os.path.isfile(cfg):
+            try:
+                with open(cfg, encoding='utf-8-sig') as f:
+                    order = [p for p in json.load(f).get('load_order', []) if not str(p).startswith('dcmm_')]
+            except Exception:
+                order = []
+        if os.path.isdir(root):
+            for d in os.listdir(root):
+                if d.startswith('dcmm_') and os.path.isdir(os.path.join(root, d)):
+                    shutil.rmtree(os.path.join(root, d))
+        for m in self.enabled_mods():
+            if m.pack_files():
+                name = 'dcmm_' + re.sub(r'[^a-z0-9_]+', '_', m.id.lower()).strip('_')
+                shutil.copytree(m.pack_dir, os.path.join(root, name))
+                order.append(name)
+                self.log(f'  {m.name}: data pack installed')
+        if order or os.path.isfile(cfg):
+            os.makedirs(root, exist_ok=True)
+            with open(cfg, 'w', encoding='utf-8') as f:
+                json.dump({'schema_version': 1, 'load_order': order}, f, indent=2)
+
+        lang_dir = os.path.join(self.run_dir, 'save', 'lang')
+        layers = {}
+        for m in self.enabled_mods():
+            for lf in m.lang_files():
+                with open(os.path.join(m.lang_dir, lf), encoding='utf-8-sig') as f:
+                    layers.setdefault(lf[:-5], []).append(json.load(f))
+        owned = set(self.state.get('lang_owned', []))
+        for code in owned - set(layers):            # a language no enabled mod changes any more
+            p = os.path.join(lang_dir, code + '.json')
+            if os.path.isfile(p):
+                os.remove(p)
+            if os.path.isfile(p + '.user-backup'):
+                os.replace(p + '.user-backup', p)
+        for code, parts in layers.items():
+            p = os.path.join(lang_dir, code + '.json')
+            os.makedirs(lang_dir, exist_ok=True)
+            if os.path.isfile(p) and code not in owned:
+                os.replace(p, p + '.user-backup')    # your own translation file stays the bottom layer
+            merged = {}
+            if os.path.isfile(p + '.user-backup'):
+                with open(p + '.user-backup', encoding='utf-8-sig') as f:
+                    merged.update(json.load(f))
+            for part in parts:
+                merged.update(part)
+            with open(p, 'w', encoding='utf-8') as f:
+                json.dump(merged, f, indent=2, ensure_ascii=False)
+            self.log(f'  text: {code} ({len(merged)} message(s) changed)')
+        self.state['lang_owned'] = sorted(layers)
+        self.save()
+
+    def deploy_content(self, force=False):
+        """Returns the data folder the game should use."""
+        self.deploy_packs()
+        mods = [m for m in self.enabled_mods() if m.data_files()]
+        if not mods:
+            return self.base_data
+        if not os.path.isdir(self.base_data) or not os.listdir(self.base_data):
+            raise PatchError(f'no extracted game data in {self.base_data} - run Setup_Chronicle.bat first')
+        sig = self.content_signature()
+        if not force and sig == self.state.get('content_sig') and os.path.isdir(self.modded_data):
+            self.log('Content mods unchanged, reusing data_modded.')
+            return self.modded_data
+        self.log('Building data_modded (links to your original data + mod files)...')
+        if os.path.isdir(self.modded_data):
+            shutil.rmtree(self.modded_data)
+        linked = copied = 0
+        for rel in walk_files(self.base_data):
+            src = os.path.join(self.base_data, rel)
+            dst = os.path.join(self.modded_data, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            try:
+                os.link(src, dst); linked += 1
+            except OSError:
+                shutil.copy2(src, dst); copied += 1
+        self.log(f'  {linked} files linked' + (f', {copied} copied' if copied else ''))
+        existing = {r.lower(): r for r in walk_files(self.modded_data)}
+        for m in mods:                       # later mods overwrite earlier ones
+            n = 0
+            for rel, src in m.content():
+                src = self._source(src)
+                if src is None:
+                    continue
+                dst = os.path.join(self.modded_data, existing.get(rel.lower(), rel))
+                if os.path.lexists(dst):
+                    os.remove(dst)           # break the hard link first so the original stays untouched
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                try:
+                    os.link(src, dst)        # the game only reads: a link is as good as a copy
+                except OSError:
+                    shutil.copy2(src, dst)
+                existing[rel.lower()] = existing.get(rel.lower(), rel)
+                n += 1
+            self.log(f'  {m.name}: {n} file(s)')
+        self.state['content_sig'] = sig
+        self.save()
+        return self.modded_data
+
+    # -- code
+    def code_signature(self):
+        return [m.id for m in self.enabled_mods() if m.has_code] + \
+            [s for m in self.enabled_mods() for s in m.signature(content=False)]
+
+    def _src(self, rel):
+        return os.path.join(self.chronicle, *rel.split('/'))
+
+    def _remember(self, rel):
+        t = self.state['touched']
+        if rel in t:
+            return
+        p = self._src(rel)
+        existed = os.path.isfile(p)
+        if existed:
+            b = os.path.join(self.pristine, *rel.split('/'))
+            os.makedirs(os.path.dirname(b), exist_ok=True)
+            shutil.copy2(p, b)
+        t[rel] = {'existed': existed, 'after': None}
+
+    def _keep_applied(self, rel):
+        """Note rel as the code mods left it (hash and a copy), so a later hand edit can be told apart from them."""
+        p = self._src(rel)
+        info = self.state['touched'][rel]
+        info['after'] = sha1(p) if os.path.isfile(p) else None
+        if info['after'] is not None:
+            a = os.path.join(self.applied, *rel.split('/'))
+            os.makedirs(os.path.dirname(a), exist_ok=True)
+            shutil.copyfile(p, a)
+
+    def hand_edited(self):
+        """[rel] of files the code mods change that were edited by hand since the mods were applied."""
+        return sorted(rel for rel, info in self.state['touched'].items() if info.get('after') is not None
+                      and (sha1(self._src(rel)) if os.path.isfile(self._src(rel)) else None) != info['after'])
+
+    def _applied_text(self, rel, info):
+        a = os.path.join(self.applied, *rel.split('/'))
+        if os.path.isfile(a) and sha1(a) == info['after']:
+            return read_text(a)
+        import modkit  # no copy (applied by an older Mod Manager): rebuild it from the original and the enabled mods
+        try:
+            text = modkit._expected(self, rel)
+        except (PatchError, OSError):
+            text = None
+        if text is not None and hashlib.sha1(text.encode('utf-8', 'surrogateescape')).hexdigest() == info['after']:
+            return text
+        raise PatchError(f'{rel} was edited by hand after the code mods were applied, and the Mod Manager cannot tell '
+                         'your edit apart from the mods\' changes (the enabled mods or their patches changed since). '
+                         'Nothing was changed. Copy your edit out and undo it in the file, then build again.')
+
+    def restore_source(self):
+        """Undo every code change the manager made. A file edited by hand since keeps the edit: it is taken as a diff
+        against the file as the mods left it and put onto the original. If any edit does not fit, nothing changes."""
+        import modkit
+        t = self.state['touched']
+        plan = {}  # rel -> ('copy', backup) | ('text', str) | None (remove)
+        for rel, info in t.items():
+            p, b = self._src(rel), os.path.join(self.pristine, *rel.split('/'))
+            orig = ('copy', b) if info['existed'] else None
+            plan[rel] = orig
+            if info.get('after') is None or (sha1(p) if os.path.isfile(p) else None) == info['after']:
+                continue
+            fix = (f'Nothing was changed. Put the edit into a mod (py dcmod.py capture MOD {rel}, or the Mod Manager\'s '
+                   '"Patch from My Edits") or undo it in the file, then build again.')
+            now = read_text(p)
+            if now is None:
+                self.log(f'  {rel} was deleted by hand - leaving it deleted')
+                plan[rel] = None
+                continue
+            if not info['existed']:
+                raise PatchError(f'{rel} is a file a code mod adds, and it was edited by hand: rebuilding the source '
+                                 f'would lose the edit. {fix}')
+            diff = modkit._diff(rel, self._applied_text(rel, info), now)
+            parsed = parse_patch(diff)
+            try:
+                plan[rel] = ('text', apply_hunks(read_text(b), parsed[0][2] if parsed else [], rel))
+            except PatchError as e:
+                shown = diff.splitlines()
+                shown = '\n'.join(shown[:40] + (['...'] if len(shown) > 40 else []))
+                raise PatchError(f'{rel} was edited by hand where a code mod changed it, so the edit does not fit the '
+                                 f'original file ({e}).\nYour edit, against the file as the mods left it:\n{shown}\n'
+                                 f'{fix}') from None
+            self.log(f'  {rel}: your hand edit is kept - moved onto the original, the mods go on top again')
+        for rel, how in plan.items():
+            p = self._src(rel)
+            if how is None:
+                if os.path.isfile(p):
+                    os.remove(p)
+                continue
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            if how[0] == 'copy':
+                shutil.copyfile(how[1], p)  # a new mtime: the build must recompile what was put back
+            else:
+                with open(p, 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
+                    f.write(how[1])
+        t.clear()
+        for d in (self.pristine, self.applied):
+            if os.path.isdir(d):
+                shutil.rmtree(d)
+        self.state['code_sig'] = None
+        self.save()
+
+    def apply_code(self, force=False):
+        """Returns True if the source changed (needs a build)."""
+        if not os.path.isfile(os.path.join(self.chronicle, 'build.bat')):
+            raise PatchError(f'Chronicle source not found at {self.chronicle} - run Setup_Chronicle.bat first')
+        sig = self.code_signature()
+        if not force and sig == self.state.get('code_sig'):
+            if not os.path.isfile(os.path.join(self.home, '.source_base.zip')):
+                self._snapshot()
+            return False
+        self.log('Applying code mods...')
+        self.restore_source()
+        try:
+            for m in self.enabled_mods():
+                for rel in m.source_files():
+                    self._remember(rel)
+                    dst = self._src(rel)
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copyfile(os.path.join(m.source_dir, rel), dst)  # a new mtime, so it rebuilds
+                for pf in m.patch_files():
+                    with open(pf, encoding='utf-8', errors='surrogateescape') as f:
+                        parsed = parse_patch(f.read())
+                    if not parsed:
+                        raise PatchError(f'{m.name}: {os.path.basename(pf)} has no changes in it')
+                    for old, new, hunks in parsed:
+                        o, n = strip_prefix(old), strip_prefix(new)
+                        rel = n or o
+                        self._remember(rel)
+                        p = self._src(rel)
+                        label = f'{m.name} / {os.path.basename(pf)} / {rel}'
+                        if n is None:                         # deleted file
+                            if os.path.isfile(p):
+                                os.remove(p)
+                            continue
+                        if o is None:
+                            text = ''
+                        else:
+                            if not os.path.isfile(p):
+                                raise PatchError(f'{label}: file not found in the source')
+                            with open(p, encoding='utf-8', errors='surrogateescape', newline='') as f:
+                                text = f.read()
+                        out = apply_hunks(text, hunks, label)
+                        os.makedirs(os.path.dirname(p), exist_ok=True)
+                        with open(p, 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
+                            f.write(out)
+                if m.has_code:
+                    self.log(f'  {m.name}: applied')
+        except Exception:
+            self.log('Undoing partial changes...')
+            self.restore_source()
+            raise
+        for rel in self.state['touched']:
+            self._keep_applied(rel)
+        self.state['code_sig'] = sig
+        self.save()
+        self._snapshot()
+        return True
+
+    def _snapshot(self):
+        """The source with no code mod, kept so the Mod Manager can tell your own edits apart (modkit)."""
+        try:
+            import modkit
+            modkit.snapshot_source(self)
+        except Exception as e:  # only "Make patch from my edits" needs it
+            self.log(f'  (could not keep a copy of the original source: {e})')
+
+    # -- build / run
+    def build(self, run_cmd):
+        """run_cmd(args, cwd) -> exit code; streams its own output."""
+        self.log(f'Building Chronicle ({CONFIG})...')
+        # The full path: with NoDefaultCurrentDirectoryInExePath set, cmd does not look in the current folder.
+        code = run_cmd(['cmd', '/c', os.path.join(self.chronicle, 'build.bat'), CONFIG], self.chronicle)
+        if code != 0:
+            raise PatchError(f'build failed (exit code {code}) - see the log above')
+        self.log('Build finished.')
+
+    def dev_args(self):
+        """Game options from the Settings tab's Dev Tools section; only while the Dev Tools mod is on."""
+        reach = self.settings.get('dev_reach', '')
+        if not reach:
+            return []
+        if DEV_TOOLS not in self.state.get('enabled', []):
+            self.log(f'Dev Tools: floors not opened - turn on the "{DEV_TOOLS}" mod and Build & Play to use them.')
+            return []
+        try:
+            dungeon, floor = (int(x) for x in reach.split(':'))
+            ok = 0 <= dungeon < len(DUNGEONS) and 1 <= floor <= DUNGEONS[dungeon][1]
+        except ValueError:
+            ok = False
+        if not ok:
+            self.log(f'Dev Tools: "{reach}" is not a dungeon and floor - set it again on the Settings tab.')
+            return []
+        self.log(f'Dev Tools: {DUNGEONS[dungeon][0]} floors open down to floor {floor}.')
+        return ['--reach', reach]
+
+    def launch(self, data_dir, edit_dir=None):
+        """edit_dir: where the room editor (F5 in a room) saves; default the "Room Edits" mod folder."""
+        if not os.path.isfile(self.exe):
+            raise PatchError('the game has not been built yet - press Build & Play')
+        save = os.path.join(self.run_dir, 'save')
+        args = [self.exe, '--data', data_dir, '--save', save] + self.settings.get('launch_args', '').split()
+        if '--reach' not in args:
+            args += self.dev_args()
+        if '--edit-dir' not in args:
+            args += ['--edit-dir', edit_dir or os.path.join(self.settings['mods'], 'Room Edits')]
+        self.log('Starting: ' + ' '.join(f'"{a}"' if ' ' in a else a for a in args))
+        logs = os.path.join(self.run_dir, 'logs')
+        os.makedirs(logs, exist_ok=True)
+        latest = os.path.join(logs, 'latest.log')
+        out = open(latest, 'w', encoding='utf-8', errors='replace')
+        p = subprocess.Popen(args, cwd=self.run_dir, stdout=out, stderr=subprocess.STDOUT)
+        self.log(f'  The game writes its log to {latest}')
+
+        def watch():
+            code = p.wait()
+            out.close()
+            stamp = time.strftime('%Y%m%d-%H%M%S')
+            shutil.copyfile(latest, os.path.join(logs, f'game-{stamp}.log'))
+            for old in sorted(f for f in os.listdir(logs) if f.startswith('game-'))[:-10]:  # keep the last 10
+                os.remove(os.path.join(logs, old))
+            if code != 0:
+                self.log(f'The game stopped with an error (exit code {code}). Open "Game log" to see what happened.')
+                try:
+                    import modkit
+                    with open(latest, encoding='utf-8', errors='replace') as f:
+                        for n, line, who in modkit.explain_log(self, f.read())[-5:]:
+                            self.log(f'  line {n}: {line.strip()[:160]}' + (f'   <- from {", ".join(who)}' if who else ''))
+                except Exception:
+                    pass
+        threading.Thread(target=watch, daemon=True).start()
+        if os.path.normcase(os.path.abspath(data_dir)) == os.path.normcase(os.path.abspath(self.modded_data)):
+            threading.Thread(target=self._live, args=(p,), daemon=True).start()
+            self.log('  Live: save a file of a turned-on mod while the game runs and it is used at once '
+                     '(the room you are in is rebuilt; F6 in the game reloads by hand).')
+        return p
+
+    # -- live: mods' files changed while the game runs
+    def _wanted(self):
+        """rel.lower() -> (rel, file): the turned-on mods' data files, later mods winning, as deploy_content links them."""
+        out = {}
+        for m in self.enabled_mods():
+            for rel, src in m.content():
+                out[rel.lower()] = (rel, src)
+        return out
+
+    def _source(self, src):
+        """The file to put in the game's data for a mod file: a script source (.stb.dcs) compiled into .scripts/
+        (a new file each time it changes, never written in place: data_modded links to it). None when it doesn't
+        compile: the game keeps its own script, and the log says why."""
+        if not src.lower().endswith('.dcs'):
+            return src
+        import dcscript
+        try:
+            data = dcscript.build(src)
+        except (dcscript.CompileError, dcscript.ScriptError, OSError, UnicodeError) as e:
+            self.log(f'  Script {src} not used: {e}')
+            return None
+        folder = os.path.join(self.home, '.scripts')
+        os.makedirs(folder, exist_ok=True)
+        out = os.path.join(folder, hashlib.sha1(os.path.abspath(src).lower().encode()).hexdigest()[:16] + '.stb')
+        try:
+            with open(out, 'rb') as f:
+                if f.read() == data:
+                    return out
+        except OSError:
+            pass
+        with open(out + '.new', 'wb') as f:
+            f.write(data)
+        os.replace(out + '.new', out)
+        return out
+
+    def live_stamp(self):
+        """Changes whenever a turned-on mod's data file is saved, added or removed."""
+        out = []
+        for key, (_, src) in sorted(self._wanted().items()):
+            try:
+                st = os.stat(src)
+            except OSError:
+                continue
+            out.append((key, src, st.st_size, st.st_mtime_ns))
+        return out
+
+    def sync_content(self, before):
+        """Brings data_modded up to date with the turned-on mods without building it again, while the game runs on
+        it. before: _wanted() at the last sync (or deploy). Returns (_wanted() now, how many files changed).
+        Only links in data_modded are replaced; the original data is never written."""
+        now = self._wanted()
+        changed = 0
+        for key, (rel, src) in now.items():
+            dst = os.path.join(self.modded_data, *rel.split('/'))
+            src = self._source(src)
+            if src is None:                  # a script that doesn't compile: the game's own
+                src = os.path.join(self.base_data, *rel.split('/'))
+                if not os.path.isfile(src):
+                    if os.path.lexists(dst):
+                        os.remove(dst)
+                        changed += 1
+                    continue
+            if not _same_file(dst, src):
+                _link_over(src, dst)
+                changed += 1
+        for key, (rel, _) in before.items():
+            if key in now:
+                continue
+            dst = os.path.join(self.modded_data, *rel.split('/'))
+            base = os.path.join(self.base_data, *rel.split('/'))
+            if os.path.isfile(base):
+                _link_over(base, dst)        # the game's own file again
+            elif os.path.lexists(dst):
+                os.remove(dst)
+            changed += 1
+        return now, changed
+
+    def _live(self, p):
+        """While the game runs: when a turned-on mod's files change, update data_modded and ask the game to reload
+        (it watches reload.request beside its data folder)."""
+        request = os.path.join(os.path.dirname(os.path.abspath(self.modded_data)), 'reload.request')
+        before, stamp = self._wanted(), self.live_stamp()
+        while p.poll() is None:
+            time.sleep(1)
+            if self.live_stamp() == stamp:
+                continue
+            time.sleep(0.5)                  # let the program saving it finish
+            stamp = self.live_stamp()
+            try:
+                before, n = self.sync_content(before)
+                with open(request, 'w') as f:
+                    f.write(time.strftime('%H:%M:%S'))
+                self.log(f'Live: mod files changed{f" ({n} relinked)" if n else ""} - the game reloads them.')
+            except OSError as e:
+                self.log(f'Live: could not update the running game: {e}')
+
+    # -- PCSX2 pnach patches
+    def pnach_files(self):
+        d = self.settings['pcsx2_patches']
+        crc = self.settings['pcsx2_crc'].upper()
+        if not os.path.isdir(d):
+            return []
+        return [os.path.join(d, f) for f in sorted(os.listdir(d))
+                if f.lower().endswith('.pnach') and crc in f.upper()]
+
+    def pnach_sections(self):
+        """-> [(name, description, file)]"""
+        out = []
+        for pf in self.pnach_files():
+            cur = None
+            with open(pf, encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    s = line.strip()
+                    m = re.match(r'^\[(.+)\]$', s)
+                    if m:
+                        cur = [m.group(1), '', os.path.basename(pf)]
+                        out.append(cur)
+                    elif cur is not None and s.lower().startswith('description=') and not cur[1]:
+                        cur[1] = s.split('=', 1)[1].strip()
+        return [tuple(x) for x in out]
+
+    def _ini_lines(self):
+        p = self.settings['pcsx2_gamesettings']
+        if not os.path.isfile(p):
+            return []
+        with open(p, encoding='utf-8', errors='replace') as f:
+            return f.read().splitlines()
+
+    def pnach_enabled(self):
+        en, sec = [], None
+        for line in self._ini_lines():
+            s = line.strip()
+            if s.startswith('['):
+                sec = s
+            elif sec == '[Patches]' and re.match(r'(?i)^Enable\s*=', s):
+                en.append(s.split('=', 1)[1].strip())
+        return en
+
+    def set_pnach_enabled(self, names):
+        lines = self._ini_lines()
+        out, sec, wrote = [], None, False
+        block = [f'Enable = {n}' for n in names]
+        for line in lines:
+            s = line.strip()
+            if s.startswith('['):
+                if sec == '[Patches]' and not wrote:
+                    while out and not out[-1].strip():
+                        out.pop()
+                    out += block + ['']
+                    wrote = True
+                sec = s
+                out.append(line)
+                continue
+            if sec == '[Patches]' and re.match(r'(?i)^Enable\s*=', s):
+                continue
+            out.append(line)
+        if not wrote:
+            if sec != '[Patches]':
+                if out and out[-1].strip():
+                    out.append('')
+                out.append('[Patches]')
+            out += block
+        p = self.settings['pcsx2_gamesettings']
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, 'w', encoding='utf-8', newline='\r\n') as f:
+            f.write('\n'.join(out) + '\n')

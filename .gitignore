@@ -1,0 +1,14 @@
+# Machine state, backups and extracted game data
+__pycache__/
+.applied_source/
+.backup_source/
+.base/
+.handedit_backup_*/
+.repair_backup_*/
+.sounds/
+.scripts/
+.source_base.zip*
+state.json*
+settings.json
+inbox/
+outbox/
