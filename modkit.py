@@ -517,6 +517,7 @@ def _expected(mgr, rel):
 
 def changed_sources(mgr):
     """[rel] of source files that differ from what the Mod Manager left: edits made by hand."""
+    mgr.reload_state(('touched', 'code_sig'))  # another window or dcmod run may have built since mgr loaded
     if not os.path.isfile(_base_zip(mgr)):
         raise core.PatchError('no snapshot of the source yet - press Build once, then make your edits')
     if mgr.state.get('code_sig') != mgr.code_signature():
@@ -544,6 +545,7 @@ def _diff(rel, before, after):
 def capture_edits(mgr, mod, files=None):
     """Turn hand edits in the Chronicle source into a patch in mod/patches. The edits stay in the source if the mod
     is on (it now owns them); if it is off they are taken out again until it is turned on."""
+    mgr.reload_state(('touched', 'code_sig'))
     files = changed_sources(mgr) if files is None else files
     if not files:
         raise core.PatchError('no edits found: the source is exactly what the Mod Manager left')
@@ -771,6 +773,19 @@ def _self_check():
         mgr.restore_source()
         assert not os.path.exists(z) and os.path.isfile(notes)
         assert mgr.apply_code(force=True) is True and open(z).read() == 'int z;\n'
+
+        # an old window saving later does not put back old build records; an overwritten record is not a hand edit
+        old = core.Manager(home, log=lambda s: None)
+        old.settings.update(chronicle=chron, mods=mods)
+        put(hand + ['int tail;\n'])  # so this build's records differ from the ones the old window holds
+        mgr.apply_code(force=True)
+        old.state['content_sig'] = ['x']
+        old.save()
+        assert core.Manager(home, log=lambda s: None).state['touched'] == mgr.state['touched']
+        mgr.state['touched']['port/src/y.cpp']['after'] = '0' * 40
+        mgr.save()
+        assert mgr.hand_edited() == []
+        assert mgr.apply_code(force=True) is True and open(y, newline='').read() == ''.join(hand + ['int tail;\n'])
 
         # the log
         mgr.state['enabled'] = ['A']

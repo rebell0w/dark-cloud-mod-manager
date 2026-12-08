@@ -864,10 +864,11 @@ class App:
             names[dungeon]  # out of range falls back below
         except (ValueError, IndexError):
             dungeon, floor = 0, 10
+        self._dev_start_line(box)
         self.dev_on = tk.BooleanVar(value=bool(self.mgr.settings.get('dev_reach')))
         self.dev_dungeon = tk.StringVar(value=names[dungeon])
         line = ttk.Frame(box)
-        line.pack(anchor='w')
+        line.pack(anchor='w', pady=(10, 0))
         ttk.Checkbutton(line, text='Open the floor list of', variable=self.dev_on, command=self._dev_save).pack(side='left')
         pick = ttk.Combobox(line, values=names, textvariable=self.dev_dungeon, state='readonly', width=22)
         pick.pack(side='left', padx=4)
@@ -880,7 +881,60 @@ class App:
         self.dev_floor.bind('<Return>', lambda e: self._dev_save())
         ttk.Label(box, foreground='#555', justify='left', text=(
             'Needs the "Dev Tools" mod on. Used each time you start the game from here, so you can test deep floors\n'
-            'without playing down to them. Floors it opens stay open once you save: use a copy of your save.')).pack(anchor='w', pady=(6, 0))
+            'without playing down to them, in your own save (not used while a test game is ticked).\n'
+            'Floors it opens stay open once you save: use a copy of your save.')).pack(anchor='w', pady=(6, 0))
+
+    def _dev_start_line(self, box):
+        """Start a new test game at a chapter's town or dungeon (dev_start "PLACE:FLOOR")."""
+        labels = [f'{name} (chapter {chapter})' for name, _, chapter, _ in core.PLACES]
+        place, floor = len(labels) - 1, 10
+        try:
+            place, floor = (int(x) for x in self.mgr.settings.get('dev_start', '').split(':'))
+            labels[place]  # out of range falls back below
+        except (ValueError, IndexError):
+            place, floor = len(labels) - 1, 10
+        self.start_on = tk.BooleanVar(value=bool(self.mgr.settings.get('dev_start')))
+        self.start_place = tk.StringVar(value=labels[place])
+        line = ttk.Frame(box)
+        line.pack(anchor='w')
+        ttk.Checkbutton(line, text='Start a test game in', variable=self.start_on, command=self._dev_start_save).pack(side='left')
+        pick = ttk.Combobox(line, values=labels, textvariable=self.start_place, state='readonly', width=34)
+        pick.pack(side='left', padx=4)
+        pick.bind('<<ComboboxSelected>>', lambda e: self._dev_start_save())
+        self.start_floor_label = ttk.Label(line, text='floors open down to')
+        self.start_floor_label.pack(side='left')
+        self.start_floor = ttk.Spinbox(line, from_=1, to=25, width=4, command=self._dev_start_save)
+        self.start_floor.set(floor)
+        self.start_floor.pack(side='left', padx=4)
+        self.start_floor.bind('<FocusOut>', lambda e: self._dev_start_save())
+        self.start_floor.bind('<Return>', lambda e: self._dev_start_save())
+        ttk.Label(box, foreground='#555', justify='left', text=(
+            'Play skips the title and starts a NEW game set to that chapter: story progress, party members with their\n'
+            'first weapons, earlier towns and dungeons visited, every floor of earlier dungeons open. Your saves are not\n'
+            'used or changed unless you save in it. Untick it to play your own save again.')).pack(anchor='w', pady=(4, 0))
+        self._dev_start_save(write=False)
+
+    def _dev_start_save(self, write=True):
+        labels = [f'{name} (chapter {chapter})' for name, _, chapter, _ in core.PLACES]
+        place = labels.index(self.start_place.get())
+        dungeon = core.PLACES[place][3]
+        top = core.DUNGEONS[dungeon][1] if dungeon is not None else 1
+        try:
+            floor = int(self.start_floor.get())
+        except ValueError:
+            floor = top
+        floor = max(1, min(top, floor))
+        self.start_floor.configure(to=top, state='normal')
+        self.start_floor.set(floor)
+        self.start_floor.configure(state='normal' if dungeon is not None else 'disabled')
+        self.start_floor_label.configure(state='normal' if dungeon is not None else 'disabled')
+        if not write:
+            return
+        self.mgr.settings['dev_start'] = f'{place}:{floor}' if self.start_on.get() else ''
+        self.mgr.reload_state()  # save() writes the mod list too: keep what another window changed
+        self.mgr.save()
+        if self.start_on.get() and core.DEV_TOOLS not in self.mgr.state.get('enabled', []):
+            self.log(f'Dev Tools: turn on the "{core.DEV_TOOLS}" mod on the PC Port Mods tab, then Build & Play.')
 
     def _dev_save(self):
         index = [name for name, _ in core.DUNGEONS].index(self.dev_dungeon.get())

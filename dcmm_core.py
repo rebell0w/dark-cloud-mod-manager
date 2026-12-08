@@ -29,6 +29,13 @@ CONFIG = 'windows-x64-release'
 DEV_TOOLS = 'Dev Tools'
 DUNGEONS = (('Divine Beast Cave', 15), ('Wise Owl Forest', 17), ('Shipwreck', 18),
             ('Sun and Moon Temple', 18), ('Moon Sea', 15), ('Gallery of Time', 25))
+# Where a Dev Tools test game can start: (name, --jump value, chapter for --story, dungeon number or None).
+PLACES = (('Norune Village', 'edit:0', 1, None), ('Divine Beast Cave', 'dungeon:0', 1, 0),
+          ('Matataki Village', 'edit:1', 2, None), ('Wise Owl Forest', 'dungeon:1', 2, 1),
+          ('Queens', 'edit:2', 3, None), ('Shipwreck', 'dungeon:2', 3, 2),
+          ('Muska Lacka', 'edit:3', 4, None), ('Sun and Moon Temple', 'dungeon:3', 4, 3),
+          ('Yellow Drops', 'edit:4', 5, None), ('Moon Sea', 'dungeon:4', 5, 4),
+          ('Gallery of Time', 'dungeon:5', 6, 5))
 
 
 def sha1(path):
@@ -306,7 +313,14 @@ class Manager:
         self.state = {'order': [], 'enabled': [], 'touched': {}, 'code_sig': None, 'content_sig': None,
                       'lang_owned': []}
         self.state.update(self._load(self.state_path, {}))
+        self._seen = {}  # CODE_KEYS as last loaded/saved here, to tell our changes from another process's
+        self._mark_seen()
         os.makedirs(self.settings['mods'], exist_ok=True)
+
+    CODE_KEYS = ('touched', 'code_sig')  # the build's records: written only right after a reload (apply/restore/capture)
+
+    def _mark_seen(self):
+        self._seen = {k: json.loads(json.dumps(self.state.get(k))) for k in self.CODE_KEYS}
 
     # -- persistence
     @staticmethod
@@ -317,16 +331,28 @@ class Manager:
         except Exception:
             return default
 
-    def reload_state(self):
-        """Pick up changes another window (Mod Manager / Creation Kit) saved."""
-        self.state.update(self._load(self.state_path, {}))
+    def reload_state(self, keys=None):
+        """Pick up changes another window (Mod Manager / Creation Kit / dcmod) saved; only `keys` if given."""
+        disk = self._load(self.state_path, {})
+        for k, v in disk.items():
+            if keys is None or k in keys:
+                self.state[k] = v
+                if k in self.CODE_KEYS:
+                    self._seen[k] = json.loads(json.dumps(v))
 
     def save(self):
+        """Several windows and dcmod runs share these files. The build's records (CODE_KEYS) are written only if this
+        instance changed them: an old window saving something else must not put back old records of the source."""
+        disk = self._load(self.state_path, {})
+        for k in self.CODE_KEYS:
+            if k in disk and self.state.get(k) == self._seen.get(k):
+                self.state[k] = disk[k]
         for path, obj in ((self.settings_path, self.settings), (self.state_path, self.state)):
             tmp = path + '.tmp'
             with open(tmp, 'w', encoding='utf-8') as f:
                 json.dump(obj, f, indent=2)
             os.replace(tmp, path)
+        self._mark_seen()
 
     # -- paths
     @property
@@ -572,14 +598,21 @@ class Manager:
             os.makedirs(os.path.dirname(a), exist_ok=True)
             shutil.copyfile(p, a)
 
+    def _is_hand_edited(self, rel, info):
+        if info.get('after') is None:
+            return False
+        p, a = self._src(rel), os.path.join(self.applied, *rel.split('/'))
+        now = sha1(p) if os.path.isfile(p) else None
+        # the kept copy wins over the record: an older process may have saved an old record over the newer one
+        return now != info['after'] and not (now is not None and os.path.isfile(a) and sha1(a) == now)
+
     def hand_edited(self):
         """[rel] of files the code mods change that were edited by hand since the mods were applied."""
-        return sorted(rel for rel, info in self.state['touched'].items() if info.get('after') is not None
-                      and (sha1(self._src(rel)) if os.path.isfile(self._src(rel)) else None) != info['after'])
+        return sorted(rel for rel, info in self.state['touched'].items() if self._is_hand_edited(rel, info))
 
     def _applied_text(self, rel, info):
         a = os.path.join(self.applied, *rel.split('/'))
-        if os.path.isfile(a) and sha1(a) == info['after']:
+        if os.path.isfile(a):  # written with the record by the last apply; newer than an overwritten record
             return read_text(a)
         import modkit  # no copy (applied by an older Mod Manager): rebuild it from the original and the enabled mods
         try:
@@ -592,17 +625,19 @@ class Manager:
                          'your edit apart from the mods\' changes (the enabled mods or their patches changed since). '
                          'Nothing was changed. Copy your edit out and undo it in the file, then build again.')
 
-    def restore_source(self):
+    def restore_source(self, fresh=True):
         """Undo every code change the manager made. A file edited by hand since keeps the edit: it is taken as a diff
         against the file as the mods left it and put onto the original. If any edit does not fit, nothing changes."""
         import modkit
+        if fresh:  # another window or dcmod run may have built since we loaded (apply_code's undo passes False)
+            self.reload_state(('touched', 'code_sig'))
         t = self.state['touched']
         plan = {}  # rel -> ('copy', backup) | ('text', str) | None (remove)
         for rel, info in t.items():
             p, b = self._src(rel), os.path.join(self.pristine, *rel.split('/'))
             orig = ('copy', b) if info['existed'] else None
             plan[rel] = orig
-            if info.get('after') is None or (sha1(p) if os.path.isfile(p) else None) == info['after']:
+            if not self._is_hand_edited(rel, info):
                 continue
             fix = (f'Nothing was changed. Put the edit into a mod (py dcmod.py capture MOD {rel}, or the Mod Manager\'s '
                    '"Patch from My Edits") or undo it in the file, then build again.')
@@ -648,6 +683,7 @@ class Manager:
         """Returns True if the source changed (needs a build)."""
         if not os.path.isfile(os.path.join(self.chronicle, 'build.bat')):
             raise PatchError(f'Chronicle source not found at {self.chronicle} - run Setup_Chronicle.bat first')
+        self.reload_state(('touched', 'code_sig'))  # another window or dcmod run may have built since we loaded
         sig = self.code_signature()
         if not force and sig == self.state.get('code_sig'):
             if not os.path.isfile(os.path.join(self.home, '.source_base.zip')):
@@ -673,7 +709,7 @@ class Manager:
                     self.log(f'  {m.name}: with {other}: {os.path.basename(pf)} applied')
         except Exception:
             self.log('Undoing partial changes...')
-            self.restore_source()
+            self.restore_source(fresh=False)
             raise
         for rel in self.state['touched']:
             self._keep_applied(rel)
@@ -730,11 +766,14 @@ class Manager:
     def dev_args(self):
         """Game options from the Settings tab's Dev Tools section; only while the Dev Tools mod is on."""
         reach = self.settings.get('dev_reach', '')
-        if not reach:
+        start = self.settings.get('dev_start', '')
+        if not reach and not start:
             return []
         if DEV_TOOLS not in self.state.get('enabled', []):
-            self.log(f'Dev Tools: floors not opened - turn on the "{DEV_TOOLS}" mod and Build & Play to use them.')
+            self.log(f'Dev Tools: not used - turn on the "{DEV_TOOLS}" mod and Build & Play to use it.')
             return []
+        if start:  # a new test game: the floors to open come with it
+            return self._dev_start_args(start)
         try:
             dungeon, floor = (int(x) for x in reach.split(':'))
             ok = 0 <= dungeon < len(DUNGEONS) and 1 <= floor <= DUNGEONS[dungeon][1]
@@ -746,13 +785,35 @@ class Manager:
         self.log(f'Dev Tools: {DUNGEONS[dungeon][0]} floors open down to floor {floor}.')
         return ['--reach', reach]
 
+    def _dev_start_args(self, start):
+        """dev_start "PLACE:FLOOR" (PLACES index): a new test game at that place's chapter, started there."""
+        try:
+            place, floor = (int(x) for x in start.split(':'))
+            ok = 0 <= place < len(PLACES)
+        except ValueError:
+            ok = False
+        if ok:
+            name, jump, chapter, dungeon = PLACES[place]
+            ok = dungeon is None or 1 <= floor <= DUNGEONS[dungeon][1]
+        if not ok:
+            self.log(f'Dev Tools: "{start}" is not a place to start - set it again on the Settings tab.')
+            return []
+        args = ['--jump', jump, '--story', str(chapter)]
+        where = name
+        if dungeon is not None and floor > 1:
+            args += ['--reach', f'{dungeon}:{floor}']
+            where += f', floors open down to {floor}'
+        self.log(f'Dev Tools: new test game at chapter {chapter}, starting in {where} '
+                 '(title screen skipped; your saves are not touched unless you save).')
+        return args
+
     def launch(self, data_dir, edit_dir=None):
         """edit_dir: where the room editor (F5 in a room) saves; default the "Room Edits" mod folder."""
         if not os.path.isfile(self.exe):
             raise PatchError('the game has not been built yet - press Build & Play')
         save = os.path.join(self.run_dir, 'save')
         args = [self.exe, '--data', data_dir, '--save', save] + self.settings.get('launch_args', '').split()
-        if '--reach' not in args:
+        if not {'--reach', '--jump', '--story'} & set(args):
             args += self.dev_args()
         if '--edit-dir' not in args:
             args += ['--edit-dir', edit_dir or os.path.join(self.settings['mods'], 'Room Edits')]
