@@ -29,6 +29,13 @@ CONFIG = 'windows-x64-release'
 DEV_TOOLS = 'Dev Tools'
 DUNGEONS = (('Divine Beast Cave', 15), ('Wise Owl Forest', 17), ('Shipwreck', 18),
             ('Sun and Moon Temple', 18), ('Moon Sea', 15), ('Gallery of Time', 25))
+# Where a Dev Tools test game can start: (name, --jump value, chapter for --story, dungeon number or None).
+PLACES = (('Norune Village', 'edit:0', 1, None), ('Divine Beast Cave', 'dungeon:0', 1, 0),
+          ('Matataki Village', 'edit:1', 2, None), ('Wise Owl Forest', 'dungeon:1', 2, 1),
+          ('Queens', 'edit:2', 3, None), ('Shipwreck', 'dungeon:2', 3, 2),
+          ('Muska Lacka', 'edit:3', 4, None), ('Sun and Moon Temple', 'dungeon:3', 4, 3),
+          ('Yellow Drops', 'edit:4', 5, None), ('Moon Sea', 'dungeon:4', 5, 4),
+          ('Gallery of Time', 'dungeon:5', 6, 5))
 
 
 def sha1(path):
@@ -730,11 +737,14 @@ class Manager:
     def dev_args(self):
         """Game options from the Settings tab's Dev Tools section; only while the Dev Tools mod is on."""
         reach = self.settings.get('dev_reach', '')
-        if not reach:
+        start = self.settings.get('dev_start', '')
+        if not reach and not start:
             return []
         if DEV_TOOLS not in self.state.get('enabled', []):
-            self.log(f'Dev Tools: floors not opened - turn on the "{DEV_TOOLS}" mod and Build & Play to use them.')
+            self.log(f'Dev Tools: not used - turn on the "{DEV_TOOLS}" mod and Build & Play to use it.')
             return []
+        if start:  # a new test game: the floors to open come with it
+            return self._dev_start_args(start)
         try:
             dungeon, floor = (int(x) for x in reach.split(':'))
             ok = 0 <= dungeon < len(DUNGEONS) and 1 <= floor <= DUNGEONS[dungeon][1]
@@ -746,13 +756,35 @@ class Manager:
         self.log(f'Dev Tools: {DUNGEONS[dungeon][0]} floors open down to floor {floor}.')
         return ['--reach', reach]
 
+    def _dev_start_args(self, start):
+        """dev_start "PLACE:FLOOR" (PLACES index): a new test game at that place's chapter, started there."""
+        try:
+            place, floor = (int(x) for x in start.split(':'))
+            ok = 0 <= place < len(PLACES)
+        except ValueError:
+            ok = False
+        if ok:
+            name, jump, chapter, dungeon = PLACES[place]
+            ok = dungeon is None or 1 <= floor <= DUNGEONS[dungeon][1]
+        if not ok:
+            self.log(f'Dev Tools: "{start}" is not a place to start - set it again on the Settings tab.')
+            return []
+        args = ['--jump', jump, '--story', str(chapter)]
+        where = name
+        if dungeon is not None and floor > 1:
+            args += ['--reach', f'{dungeon}:{floor}']
+            where += f', floors open down to {floor}'
+        self.log(f'Dev Tools: new test game at chapter {chapter}, starting in {where} '
+                 '(title screen skipped; your saves are not touched unless you save).')
+        return args
+
     def launch(self, data_dir, edit_dir=None):
         """edit_dir: where the room editor (F5 in a room) saves; default the "Room Edits" mod folder."""
         if not os.path.isfile(self.exe):
             raise PatchError('the game has not been built yet - press Build & Play')
         save = os.path.join(self.run_dir, 'save')
         args = [self.exe, '--data', data_dir, '--save', save] + self.settings.get('launch_args', '').split()
-        if '--reach' not in args:
+        if not {'--reach', '--jump', '--story'} & set(args):
             args += self.dev_args()
         if '--edit-dir' not in args:
             args += ['--edit-dir', edit_dir or os.path.join(self.settings['mods'], 'Room Edits')]
