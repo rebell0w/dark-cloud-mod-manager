@@ -2,12 +2,20 @@
 
   py dcmod.py list                       mods in load order, on/off, problems with the order
   py dcmod.py check [MOD ...]            check mods (all when none named); exit code 1 if any has errors
+  py dcmod.py check --committed [REV]    check what is committed (git, default HEAD) and try its code mods together
+  py dcmod.py selftest                   the Mod Manager's own self-checks (for its CI and git hooks)
+  py dcmod.py hooks                      install git hooks: no push of mods or Mod Manager code that fails the checks
   py dcmod.py sort                       put the load order right for every requires / load_after
   py dcmod.py on MOD | off MOD           turn a mod on or off
   py dcmod.py pack MOD [OUT.zip]         check, then pack a mod to share (default: <mods>/MOD.zip)
   py dcmod.py sounds [DIR]               export the game's sounds as WAV files to start from (ModManager/.sounds)
   py dcmod.py edits                      source files you edited by hand since the last build
   py dcmod.py capture MOD [FILE ...]     turn those edits into a patch in MOD (all of them when none named)
+  py dcmod.py test [--base DIR]          do the code mods go on together? every one, each alone, all but each
+                                         (in memory, nothing changes; DIR: an original Chronicle source, for CI)
+  py dcmod.py release [mods|manager] [--upload] [--out DIR]
+                                         zips for players from what is committed (mods: checked and tested
+                                         together first); --upload makes them the latest GitHub release
   py dcmod.py build                      apply the code mods and build the game
   py dcmod.py play [-- GAME ARGS]        install the content mods and start the game (log: port/run/logs)
   py dcmod.py log [FILE]                 the lines of the game's last log that look like problems, and their mods
@@ -55,6 +63,31 @@ def main(argv):
         for level, name, msg in modkit.order_problems(mgr):
             print(f'{level}: {name} {msg}')
         return 0
+    if cmd == 'check' and rest[:1] == ['--committed']:
+        bad = modkit.check_committed(mgr, rest[1] if len(rest) > 1 else 'HEAD')
+        print('the committed mods are fine' if not bad else f'{bad} problem(s) in the committed mods')
+        return 1 if bad else 0
+    if cmd == 'selftest':
+        import importlib
+        for name in ('dcscript', 'modelkit', 'soundkit', 'texlib', 'modkit'):
+            importlib.import_module(name)._self_check()
+        return 0
+    if cmd == 'hooks':
+        for repo, check in ((mgr.settings['mods'], 'check --committed "$sha"'), (HERE, 'selftest')):
+            hook = os.path.join(repo, '.git', 'hooks', 'pre-push')
+            if not os.path.isdir(os.path.dirname(hook)):
+                print(f'not a git repository: {repo}')
+                continue
+            with open(hook, 'w', newline='\n') as f:  # git runs hooks with its own sh, also on Windows
+                f.write('#!/bin/sh\n# dcmod hooks: the checks run before a push; skip once with git push --no-verify\n'
+                        f'py=$(command -v py || command -v python3 || command -v python)\n'
+                        'while read local_ref sha remote_ref remote_sha; do\n'
+                        '  [ "$sha" = 0000000000000000000000000000000000000000 ] && continue\n'
+                        f'  "$py" "{HERE.replace(os.sep, "/")}/dcmod.py" {check} || exit 1\n'
+                        'done\n')
+            os.chmod(hook, 0o755)
+            print(f'installed {hook}')
+        return 0
     if cmd == 'check':
         mods = [find(mgr, n) for n in rest] or mgr.mods()
         bad = 0
@@ -95,9 +128,25 @@ def main(argv):
         path, used = modkit.capture_edits(mgr, find(mgr, rest[0]), rest[1:] or None)
         print(f'wrote {path}' + (f'\nit builds on {", ".join(used)}: added to "requires"' if used else ''))
         return 0
+    if cmd == 'test':
+        base = rest[rest.index('--base') + 1] if '--base' in rest else None
+        bad = modkit.test_mods(mgr, base)
+        print('every set of code mods goes on' if not bad else f'{bad} set(s) of code mods do not go on')
+        return 1 if bad else 0
+    if cmd == 'release':
+        what = rest[0] if rest[:1] in (['mods'], ['manager']) else 'mods'
+        out = rest[rest.index('--out') + 1] if '--out' in rest else os.path.join(HERE, '.release', what)
+        if what == 'mods':
+            repo, zips = mgr.settings['mods'], modkit.release_mods(mgr, out)
+        else:
+            repo, zips = HERE, modkit.release_manager(mgr, out)
+        if '--upload' in rest:
+            modkit.upload_release(repo, zips, modkit.release_notes(repo))
+        return 0
     if cmd == 'build':
-        mgr.apply_code()
-        mgr.build(run_cmd)
+        with mgr.source_lock('dcmod build'):
+            mgr.apply_code()
+            mgr.build(run_cmd)
         return 0
     if cmd == 'play':
         for level, name, msg in modkit.order_problems(mgr):

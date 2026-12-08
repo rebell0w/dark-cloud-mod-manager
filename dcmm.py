@@ -741,11 +741,12 @@ class App:
     # actions
     def _prepare_and_build(self, force_build=False):
         self.mgr.reload_state()  # another window or tool may have applied/restored code since our last refresh
-        changed = self.mgr.apply_code()
-        if changed or force_build or not os.path.isfile(self.mgr.exe):
-            self.mgr.build(self.run_cmd)
-        else:
-            self.mgr.log('Code mods unchanged and the game is built - skipping the build.')
+        with self.mgr.source_lock('Mod Manager build'):  # no one applies other mods between apply and build
+            changed = self.mgr.apply_code()
+            if changed or force_build or not os.path.isfile(self.mgr.exe):
+                self.mgr.build(self.run_cmd)
+            else:
+                self.mgr.log('Code mods unchanged and the game is built - skipping the build.')
 
     def _order_ok(self):
         """Before building or playing: say what is wrong with the enabled mods and let the player decide."""

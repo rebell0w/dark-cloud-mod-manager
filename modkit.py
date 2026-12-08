@@ -9,6 +9,7 @@ mod.json (every key optional except name):
   url           where the mod comes from
 Names are the mod's folder names, as the Mod Manager lists them.
 """
+import contextlib
 import datetime
 import difflib
 import io
@@ -335,7 +336,8 @@ def check_mod(mgr, mod):
             if unknown:
                 report(WARN, f'lang/{lf}: {len(unknown)} message id(s) the game does not have, e.g. "{unknown[0]}"')
 
-    # code
+    # code: the mod's source files, then its patches one after another, as a build puts them on
+    mine = {rel: core.read_text(os.path.join(mod.source_dir, *rel.split('/'))) for rel in mod.source_files()}
     for pf in mod.patch_files():
         name = os.path.basename(pf)
         try:
@@ -349,14 +351,16 @@ def check_mod(mgr, mod):
             continue
         for old, new, hunks in parsed:
             rel = core.strip_prefix(new) or core.strip_prefix(old)
-            if core.strip_prefix(old) is None:
+            if core.strip_prefix(new) is None:
+                mine[rel] = None
                 continue
-            text = clean_source(mgr, rel)
+            new_file = core.strip_prefix(old) is None
+            text = '' if new_file else mine[rel] if rel in mine else clean_source(mgr, rel)
             if text is None:
                 report(ERROR, f'patches/{name}: changes {rel}, which is not in the game\'s source')
                 continue
             try:
-                core.apply_hunks(text, hunks, f'patches/{name} / {rel}')
+                mine[rel] = core.apply_hunks(text, hunks, f'patches/{name} / {rel}')
             except core.PatchError as e:
                 report(ERROR, f'{e} - against the original source')
     with_dir = os.path.join(mod.patch_dir, 'with')
@@ -416,6 +420,240 @@ def pack_mod(mgr, mod, zip_path):
             n += 1
     os.replace(zip_path + '.tmp', zip_path)
     return n
+
+
+# ---------------------------------------------------------------- do the code mods go on together?
+
+def mod_sets(mgr):
+    """[(label, [mods in load order])] worth trying: every code mod together, each alone, and all but each one - with
+    whatever they require, and never two that are incompatible."""
+    mods = [m for m in mgr.mods() if m.has_code]
+    by_id = {m.id: m for m in mgr.mods()}
+    order = sorted_order(mgr)
+
+    def closure(ids):
+        out, todo = set(), list(ids)
+        while todo:
+            mid = todo.pop()
+            if mid in out or mid not in by_id:
+                continue
+            out.add(mid)
+            todo += _names(meta_of(by_id[mid]), 'requires')
+        return out
+
+    def clash(ids):
+        return any(b in ids for a in ids for b in _names(meta_of(by_id[a]), 'incompatible'))
+
+    everything = set()
+    for m in mods:
+        more = closure(everything | {m.id})
+        if not clash(more):
+            everything = more
+    sets, seen = [], set()
+
+    def add(label, ids):
+        key = frozenset(ids)
+        if ids and key not in seen and not clash(ids) and any(by_id[i].has_code for i in ids):
+            seen.add(key)
+            sets.append((label, [by_id[i] for i in order if i in ids]))
+    add('every code mod', everything)
+    for m in mods:
+        add(f'{m.name} alone', closure({m.id}))
+    for m in mods:
+        if m.id in everything:
+            add(f'all but {m.name}', {i for i in everything if m.id not in closure({i})})
+    return sets
+
+
+def apply_in_memory(mods, read_base):
+    """Puts mods' source files and patches (then their compatibility patches) on the original source the way a build
+    does, without touching the disk. -> ({rel: text}, [problems])."""
+    files, problems = {}, []
+    enabled = {m.id for m in mods}
+
+    def get(rel):
+        if rel not in files:
+            files[rel] = read_base(rel)
+        return files[rel]
+
+    def put(m, pf):
+        try:
+            parsed = core.parse_patch(core.read_text(pf) or '')
+        except core.PatchError as e:
+            problems.append(f'{m.name} / {os.path.basename(pf)}: {e}')
+            return
+        for old, new, hunks in parsed:
+            o, n = core.strip_prefix(old), core.strip_prefix(new)
+            rel = n or o
+            label = f'{m.name} / {os.path.relpath(pf, m.patch_dir)} / {rel}'
+            if n is None:
+                files[rel] = None
+                continue
+            text = '' if o is None else get(rel)
+            if text is None:
+                problems.append(f'{label}: file not found in the source')
+                continue
+            try:
+                files[rel] = core.apply_hunks(text, hunks, label)
+            except core.PatchError as e:
+                problems.append(str(e))
+    for m in mods:
+        for rel in m.source_files():
+            files[rel] = core.read_text(os.path.join(m.source_dir, *rel.split('/')))
+        for pf in m.patch_files():
+            put(m, pf)
+    for m in mods:
+        for _, pf in m.compat_patches(enabled):
+            put(m, pf)
+    return files, problems
+
+
+def test_mods(mgr, base=None, log=print):
+    """Tries every set from mod_sets in memory; nothing on disk changes. `base`: a folder with the original Chronicle
+    source (as Setup_Chronicle.bat makes it); default: this machine's. -> how many sets do not go on."""
+    if base:
+        read_base = lambda rel: core.read_text(os.path.join(base, *rel.split('/')))  # noqa: E731
+    else:
+        mgr.reload_state(('touched', 'code_sig'))
+        read_base = lambda rel: clean_source(mgr, rel)  # noqa: E731
+    bad = 0
+    for label, mods in mod_sets(mgr):
+        _, problems = apply_in_memory(mods, read_base)
+        log(f'{"ok  " if not problems else "FAIL"} {label} ({len(mods)} mod(s))')
+        for p in problems:
+            log(f'       {p}')
+        bad += bool(problems)
+    return bad
+
+
+# ---------------------------------------------------------------- releases
+
+RELEASE_SKIP = ('.gitignore', '.github', 'README.md', '_release')  # in the repo, not for players
+
+
+def zip_name(mod_id):
+    """'Modern Grass & Relief' -> 'Modern-Grass-Relief.zip' (the names the download page links to)."""
+    return re.sub(r'[^A-Za-z0-9]+', '-', mod_id).strip('-') + '.zip'
+
+
+def _git(repo, *args, binary=False):
+    import subprocess
+    r = subprocess.run(['git', '-C', repo, *args], capture_output=True)
+    if r.returncode != 0:
+        raise core.PatchError(f'git {" ".join(args)}: {r.stderr.decode(errors="replace").strip()}')
+    return r.stdout if binary else r.stdout.decode('utf-8', errors='replace')
+
+
+@contextlib.contextmanager
+def committed_mods(mgr, rev='HEAD', log=print):
+    """The mods folder as committed at rev (a git commit), unpacked into a temporary folder: (a Manager that sees those
+    mods - the same source and build records, never saved - and its mods with a mod.json)."""
+    import tempfile
+    repo = mgr.settings['mods']
+    if rev == 'HEAD':
+        dirty = _git(repo, 'status', '--porcelain', '--untracked-files=no').splitlines()
+        if dirty:
+            log(f'note: {len(dirty)} changed file(s) in the mods folder are not committed and are left out')
+    with tempfile.TemporaryDirectory() as t:
+        with zipfile.ZipFile(io.BytesIO(_git(repo, 'archive', '--format=zip', rev, binary=True))) as z:
+            z.extractall(t)
+        snap = core.Manager(mgr.home, log=lambda *a: None)
+        snap.settings['mods'] = t
+        snap.state['enabled'] = [m.id for m in mgr.enabled_mods()]
+        yield snap, [m for m in snap.mods() if m.id not in RELEASE_SKIP and os.path.isfile(os.path.join(m.folder, 'mod.json'))]
+
+
+def check_committed(mgr, rev='HEAD', base=None, log=print):
+    """Every committed mod checked (errors only) and the code mods tried together. -> how many problems."""
+    with committed_mods(mgr, rev, log) as (snap, mods):
+        errors = [f'{m.name}: {msg}' for m in mods for lv, msg in check_mod(snap, m) if lv == ERROR]
+        for e in errors:
+            log(f'error: {e}')
+        return len(errors) + test_mods(snap, base, log=log)
+
+
+def release_mods(mgr, out_dir, log=print):
+    """The mods as committed (git HEAD of the mods folder, never half-done work in the folder), checked and tried
+    together, packed one .zip per mod plus All-Dark-Cloud-Mods.zip into out_dir. -> [zip paths]. Stops on any error."""
+    head = _git(mgr.settings['mods'], 'rev-parse', '--short', 'HEAD').strip()
+    if check_committed(mgr, log=log):
+        raise core.PatchError('the committed mods have problems (above) - fix them first')
+    os.makedirs(out_dir, exist_ok=True)
+    with committed_mods(mgr, log=lambda *a: None) as (snap, mods):
+        out = []
+        for m in mods:
+            path = os.path.join(out_dir, zip_name(m.id))
+            pack_mod(snap, m, path)
+            out.append(path)
+        everything = os.path.join(out_dir, 'All-Dark-Cloud-Mods.zip')
+        root = snap.settings['mods']
+        with zipfile.ZipFile(everything + '.tmp', 'w', zipfile.ZIP_DEFLATED) as z:
+            for rel in core.walk_files(root):
+                if rel.split('/')[0] not in RELEASE_SKIP:
+                    z.write(os.path.join(root, *rel.split('/')), rel)
+        os.replace(everything + '.tmp', everything)
+        out.append(everything)
+    log(f'{len(out)} zip(s) of the mods at commit {head} -> {out_dir}')
+    return out
+
+
+def release_manager(mgr, out_dir, log=print):
+    """The Mod Manager as committed: Dark-Cloud-Mod-Manager.zip, its files under ModManager/ and the launchers beside
+    it (they start ModManager\\...)."""
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, 'Dark-Cloud-Mod-Manager.zip')
+    with zipfile.ZipFile(io.BytesIO(_git(mgr.home, 'archive', '--format=zip', 'HEAD', binary=True))) as src, \
+            zipfile.ZipFile(path + '.tmp', 'w', zipfile.ZIP_DEFLATED) as z:
+        for info in src.infolist():
+            if info.is_dir() or info.filename.startswith('.github/'):
+                continue
+            data = src.read(info)
+            z.writestr('ModManager/' + info.filename, data)
+            if info.filename.startswith('launchers/'):
+                z.writestr(info.filename[len('launchers/'):], data)
+    os.replace(path + '.tmp', path)
+    log(f'Dark-Cloud-Mod-Manager.zip of commit {_git(mgr.home, "rev-parse", "--short", "HEAD").strip()} -> {out_dir}')
+    return [path]
+
+
+def upload_release(repo_dir, zips, notes, log=print):
+    """A GitHub release of repo_dir's HEAD (gh must be signed in), tagged vYYYY.MM.DD (.2, .3... on the same day),
+    made the latest: the download page's releases/latest/download/<zip> links then get these. -> its URL."""
+    import shutil
+    import subprocess
+    gh = shutil.which('gh') or r'C:\Program Files\GitHub CLI\gh.exe'
+    if not os.path.isfile(gh) and not shutil.which('gh'):
+        raise core.PatchError('GitHub CLI (gh) not found - install it and run: gh auth login')
+    if _git(repo_dir, 'status', '-sb').splitlines()[0].find('ahead') >= 0:
+        raise core.PatchError(f'{repo_dir} has commits that are not pushed yet - push them first')
+    tags = set(_git(repo_dir, 'ls-remote', '--tags', 'origin').split())
+    tag = 'v' + datetime.date.today().strftime('%Y.%m.%d')
+    n = 1
+    while f'refs/tags/{tag if n == 1 else f"{tag}.{n}"}' in tags:
+        n += 1
+    tag = tag if n == 1 else f'{tag}.{n}'
+    head = _git(repo_dir, 'rev-parse', 'HEAD').strip()
+    r = subprocess.run([gh, 'release', 'create', tag, '--target', head, '--latest', '--title', tag, '--notes', notes,
+                        *zips], cwd=repo_dir, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise core.PatchError(f'gh release create: {r.stderr.strip()}')
+    log(r.stdout.strip())
+    return r.stdout.strip()
+
+
+def release_notes(repo_dir):
+    """The commit subjects since the last release tag (or the last 20)."""
+    try:
+        _git(repo_dir, 'fetch', '-q', '--tags')  # releases made on GitHub tag there
+    except core.PatchError:
+        pass
+    try:
+        last = _git(repo_dir, 'describe', '--tags', '--abbrev=0', 'HEAD').strip()
+        span = [f'{last}..HEAD']
+    except core.PatchError:
+        span = ['-20']
+    subjects = _git(repo_dir, 'log', '--format=- %s', *span).strip()
+    return subjects or '- (no changes since the last release)'
 
 
 # ---------------------------------------------------------------- source edits -> a mod's patch
@@ -489,9 +727,14 @@ def clean_source_from_disk(mgr, rel):
         return f.read()
 
 
-def _expected(mgr, rel):
-    """The file as the Mod Manager last left it: the original plus the enabled code mods, from their own files."""
-    text = clean_source(mgr, rel)
+_CLEAN = object()
+
+
+def _expected(mgr, rel, text=_CLEAN):
+    """The file as the Mod Manager last left it: the original plus the enabled code mods, from their own files.
+    Given `text`, the mods go on that instead of the original (PatchError if one doesn't fit)."""
+    if text is _CLEAN:
+        text = clean_source(mgr, rel)
     mods = mgr.enabled_mods()
     enabled = {m.id for m in mods}
 
@@ -545,6 +788,11 @@ def _diff(rel, before, after):
 def capture_edits(mgr, mod, files=None):
     """Turn hand edits in the Chronicle source into a patch in mod/patches. The edits stay in the source if the mod
     is on (it now owns them); if it is off they are taken out again until it is turned on."""
+    with mgr.source_lock(f'making a patch for {mod.name}'):
+        return _capture_edits(mgr, mod, files)
+
+
+def _capture_edits(mgr, mod, files):
     mgr.reload_state(('touched', 'code_sig'))
     files = changed_sources(mgr) if files is None else files
     if not files:
@@ -665,6 +913,41 @@ def _self_check():
         said.clear()
         _check_grass(g, lambda level, text: said.append(level))
         assert said == [ERROR, ERROR, ERROR], said
+
+    with tempfile.TemporaryDirectory() as t:  # the source lock: a second user waits for the first; re-entrant
+        import threading
+        import time
+        first, second, said = core.Manager(t, log=lambda *a: None), core.Manager(t, log=lambda *a: None), []
+        held = threading.Event()
+
+        def hold():
+            with first.source_lock('test'), first.source_lock('inner'):
+                held.set()
+                time.sleep(1.2)
+                said.append('first done')
+        th = threading.Thread(target=hold)
+        th.start()
+        held.wait()
+        with second.source_lock('test'):
+            said.append('second in')
+        th.join()
+        assert said == ['first done', 'second in'], said
+
+    with tempfile.TemporaryDirectory() as t:  # test_mods: two mods changing the same line clash only together
+        mgr = core.Manager(os.path.join(t, 'MM'), log=lambda *a: None)
+        mgr.settings['mods'] = os.path.join(t, 'mods')
+        src = os.path.join(t, 'src')
+        os.makedirs(os.path.join(src, 'port', 'src'))
+        with open(os.path.join(src, 'port', 'src', 'x.cpp'), 'w', newline='') as f:
+            f.write(before)
+        for mid, line in (('P', 'int b_p;'), ('Q', 'int b_q;')):
+            os.makedirs(os.path.join(t, 'mods', mid, 'patches'))
+            with open(os.path.join(t, 'mods', mid, 'patches', 'p.patch'), 'w', newline='') as f:
+                f.write(_diff('port/src/x.cpp', before, before.replace('int b;', line)))
+        said = []
+        assert test_mods(mgr, src, log=said.append) == 1, said
+        assert said[0].startswith('FAIL every code mod') and 'Q / p.patch' in said[1], said
+        assert said[2:] == ['ok   P alone (1 mod(s))', 'ok   Q alone (1 mod(s))'], said  # "all but P" is Q alone
 
     with tempfile.TemporaryDirectory() as t:
         home = os.path.join(t, 'ModManager')

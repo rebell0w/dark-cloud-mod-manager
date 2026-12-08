@@ -256,7 +256,9 @@ def check_additions(data, mod_dir):
     out = []
     for rel in additions_in_mod(mod_dir):
         scn_rel = rel[:-len(ADD)]
-        if not os.path.isfile(os.path.join(data, *scn_rel.split('/'))):
+        own = os.path.isfile(os.path.join(mod_dir, 'data', *scn_rel.split('/')))  # a map the mod makes itself
+        root = os.path.join(mod_dir, 'data') if own else data
+        if not os.path.isfile(os.path.join(root, *scn_rel.split('/'))):
             out.append(('error', f'{rel}: the game has no file {scn_rel} to add objects to'))
             continue
         try:
@@ -271,12 +273,13 @@ def check_additions(data, mod_dir):
         for i, o in enumerate(doc['objects']):
             what = f'{rel}: object {i + 1}' + (f' ({o.get("name")})' if isinstance(o, dict) and o.get('name') else '')
             scene = o.get('scene') if isinstance(o, dict) else None
-            if not isinstance(scene, int) or isinstance(scene, bool) or \
-                    not os.path.isfile(os.path.join(data, *f'{scn_rel}.offset_{scene}.gltf'.split('/'))):
+            if not isinstance(scene, int) or isinstance(scene, bool) or not (
+                    scene_objects(root, scn_rel, scene) if own
+                    else os.path.isfile(os.path.join(data, *f'{scn_rel}.offset_{scene}.gltf'.split('/')))):
                 out.append(('error', f'{what}: "scene" must be the byte offset of one of the file\'s scenes '
                                      '(the number in its published <file>.offset_<n>.gltf)'))
                 continue
-            names = [n for n, _, _ in scene_objects(data, scn_rel, scene) or []]
+            names = [n for n, _, _ in scene_objects(root, scn_rel, scene) or []]
             matrix = o.get('matrix')
             if o.get('copy') not in names or str(o.get('copy')).startswith('func_'):
                 out.append(('error', f'{what}: "copy" must name one of the scene\'s objects, not {o.get("copy")!r}'))
@@ -289,12 +292,21 @@ def check_additions(data, mod_dir):
                 out.append(('warn', f'{what}: no object {o["parent"]!r} to put it under; it goes under the copied one\'s parent'))
                 good += 1
             elif o.get('mesh'):
-                gltf = os.path.join(mod_dir, 'data', *f'{scn_rel}.offset_{scene}{SUFFIX}'.split('/'))
-                try:
-                    mdoc, _ = _read(gltf)
-                    meshes = {game_name(n.get('name')) for n in mdoc.get('nodes', []) if n.get('mesh') is not None}
-                except (OSError, ValueError):
-                    meshes = set()
+                # The scene's bundle beside it: the game's maps are published per offset. A mod's own map keeps its
+                # bundles in <map>.assets/. shortcut: for those, any of the map's .mod.gltf files counts, not just the
+                # scene's own (that needs the manifest's offset -> member map); look it up if a wrong pick matters.
+                gltfs = [os.path.join(mod_dir, 'data', *f'{scn_rel}.offset_{scene}{SUFFIX}'.split('/'))]
+                assets = os.path.join(mod_dir, 'data', *f'{scn_rel}.assets'.split('/'))
+                if own and os.path.isdir(assets):
+                    gltfs = [os.path.join(assets, f) for f in sorted(os.listdir(assets)) if f.endswith(SUFFIX)]
+                gltf = gltfs[0] if len(gltfs) == 1 else assets
+                meshes = set()
+                for g in gltfs:
+                    try:
+                        mdoc, _ = _read(g)
+                        meshes |= {game_name(n.get('name')) for n in mdoc.get('nodes', []) if n.get('mesh') is not None}
+                    except (OSError, ValueError):
+                        pass
                 if o['mesh'] not in meshes:
                     out.append(('error', f'{what}: no mesh {o["mesh"]!r} in the mod\'s {os.path.basename(gltf)}'))
                 else:

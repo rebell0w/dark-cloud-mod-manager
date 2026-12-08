@@ -246,9 +246,10 @@ def _test(project, dungeon):
         else:
             KIT.mgr.set_enabled('Dungeon Floors (Creation Kit)', True)
         KIT.mgr.set_enabled(project, True)
-        if KIT.mgr.apply_code() or not os.path.isfile(KIT.mgr.exe):
-            log('Rebuilding the game with the floor loader (the first time takes a few minutes)...')
-            KIT.mgr.build(_run_logged)
+        with KIT.mgr.source_lock('Creation Kit floor test'):
+            if KIT.mgr.apply_code() or not os.path.isfile(KIT.mgr.exe):
+                log('Rebuilding the game with the floor loader (the first time takes a few minutes)...')
+                KIT.mgr.build(_run_logged)
         log('Starting the game: pick the floor you made at the floor select.')
         KIT.test_in_game(project, jump=f'dungeon:{dungeon}')
     except Exception as e:

@@ -1,0 +1,13 @@
+# The Mod Manager's self-checks on every push and pull request (py dcmod.py selftest: patches, scripts, models,
+# sounds, textures, the build lock, the mods-together test).
+name: checks
+on: [push, pull_request]
+jobs:
+  selftest:
+    runs-on: windows-latest  # players run it on Windows; the build lock uses Windows' file locks there
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python dcmod.py selftest

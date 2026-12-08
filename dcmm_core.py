@@ -12,6 +12,7 @@ Lower in the load order wins when two mods replace the same file.
 Code changes are always undone from backups before the enabled set is applied again, so the
 source tree only ever holds the original plus the mods that are currently enabled.
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -65,6 +66,31 @@ def walk_files(root):
         for f in files:
             out.append(norm(os.path.relpath(os.path.join(d, f), root)))
     return sorted(out)
+
+
+def _try_lock(f):
+    """Takes the operating system's lock on f's first byte, or returns False if another holds it."""
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(f):
+    if os.name == 'nt':
+        import msvcrt
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(f, fcntl.LOCK_UN)
 
 
 # ---------------------------------------------------------------- mods
@@ -199,6 +225,45 @@ class PatchError(Exception):
     pass
 
 
+def merge_edit(original, applied, now):
+    """Three-way merge of a hand edit: the changes from `applied` (the file as the mods left it) to `now`, put onto
+    `original` where they touch only lines the mods left as they were. Raises PatchError naming the first line of the
+    edit that is on (or right against) a line a mod changed."""
+    import difflib
+    o, a, n = (t.splitlines(keepends=True) for t in (original, applied, now))
+    ka, ko, kn = ([x.rstrip('\r\n') for x in t] for t in (a, o, n))  # line endings don't count
+    to_original = {}  # line of `applied` -> line of `original`, for the lines no mod changed
+    for tag, i1, i2, j1, _ in difflib.SequenceMatcher(None, ka, ko, autojunk=False).get_opcodes():
+        if tag == 'equal':
+            to_original.update((i1 + k, j1 + k) for k in range(i2 - i1))
+    crlf = sum(x.endswith('\r\n') for x in o) * 2 > len(o)
+    edits = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ka, kn, autojunk=False).get_opcodes():
+        if tag == 'equal':
+            continue
+        if i2 > i1:  # lines changed or removed: all of them the original's, in one run
+            if any(i not in to_original for i in range(i1, i2)) or to_original[i2 - 1] - to_original[i1] != i2 - 1 - i1:
+                raise PatchError(f'your edit at line {j1 + 1} changes a line a code mod changed')
+            start, end = to_original[i1], to_original[i2 - 1] + 1
+        else:  # lines added: between two of the original's lines (or at an end), not against a mod's change
+            at = set()
+            for i, off in ((i1 - 1, 1), (i1, 0)):
+                if 0 <= i < len(a):
+                    if i not in to_original:
+                        raise PatchError(f'your edit at line {j1 + 1} is right against a line a code mod changed')
+                    at.add(to_original[i] + off)
+            if len(at) > 1:
+                raise PatchError(f'your edit at line {j1 + 1} is where a code mod took lines out')
+            start = end = at.pop() if at else 0
+        lines = [x.rstrip('\r\n') + ('\r\n' if crlf else '\n') if x.endswith('\n') else x for x in n[j1:j2]]
+        edits.append((start, end, lines))
+    if o and edits and edits[-1][0] == len(o) and not o[-1].endswith('\n'):
+        o[-1] += '\r\n' if crlf else '\n'  # something now follows the original's unterminated last line
+    for start, end, lines in reversed(edits):
+        o[start:end] = lines
+    return ''.join(o)
+
+
 def parse_patch(text):
     """-> list of (old_path, new_path, hunks); hunk = (old_start, [(tag, line)])."""
     files = []
@@ -264,6 +329,7 @@ def apply_hunks(text, hunks, label):
         old = [s for t, s in body if t in ' -']
         new = [s for t, s in body if t in ' +']
         want = max(0, start - 1 + offset) if old else max(0, start + offset)
+        want = min(want, len(lines))  # so the search below reaches every line
 
         def match(at):
             if at < 0 or at + len(old) > len(lines):
@@ -281,7 +347,8 @@ def apply_hunks(text, hunks, label):
         if at is None:
             raise PatchError(f'{label}: hunk at line {start} does not match (the code it changes has moved or changed)')
         lines[at:at + len(old)] = new
-        offset += (at - (start - 1 if old else start)) + len(new) - len(old)
+        # = not +=: (at - start) already holds every earlier shift; adding it again sent later hunks off the file
+        offset = (at - (start - 1 if old else start)) + len(new) - len(old)
     out = eol.join(lines)
     if lines and (had_final_eol or not text):
         out += eol
@@ -314,6 +381,7 @@ class Manager:
                       'lang_owned': []}
         self.state.update(self._load(self.state_path, {}))
         self._seen = {}  # CODE_KEYS as last loaded/saved here, to tell our changes from another process's
+        self._locked = threading.local()  # source_lock's depth on this thread
         self._mark_seen()
         os.makedirs(self.settings['mods'], exist_ok=True)
 
@@ -353,6 +421,45 @@ class Manager:
                 json.dump(obj, f, indent=2)
             os.replace(tmp, path)
         self._mark_seen()
+
+    @contextlib.contextmanager
+    def source_lock(self, what):
+        """One change of the Chronicle source at a time. Mod Manager windows, the Creation Kit, dcmod runs and scripts
+        all apply mods into the same source tree and build it: two at once would build one set of mods while the other
+        rewrites the files. The lock is the operating system's (on .source.lock), so it goes with the process that
+        held it - a crash leaves nothing to clean up. Whoever comes second waits. Re-entrant on one thread."""
+        depth = getattr(self._locked, 'depth', 0)
+        if depth:
+            self._locked.depth = depth + 1
+            try:
+                yield
+            finally:
+                self._locked.depth = depth
+            return
+        path = os.path.join(self.home, '.source.lock')
+        who = path + '.who'
+        f = open(path, 'a+b')
+        try:
+            told = 0.0
+            while not _try_lock(f):
+                if time.time() - told > 60:
+                    holder = (read_text(who) or '').strip() or 'another Mod Manager window or dcmod run'
+                    self.log(f'Waiting for the source: {holder} is using it...')
+                    told = time.time()
+                time.sleep(0.5)
+            try:
+                with open(who, 'w', encoding='utf-8') as w:
+                    w.write(f'{what} (process {os.getpid()}, since {time.strftime("%H:%M:%S")})')
+            except OSError:
+                pass
+            self._locked.depth = 1
+            try:
+                yield
+            finally:
+                self._locked.depth = 0
+                _unlock(f)
+        finally:
+            f.close()
 
     # -- paths
     @property
@@ -628,6 +735,10 @@ class Manager:
     def restore_source(self, fresh=True):
         """Undo every code change the manager made. A file edited by hand since keeps the edit: it is taken as a diff
         against the file as the mods left it and put onto the original. If any edit does not fit, nothing changes."""
+        with self.source_lock('putting the original source back'):
+            self._restore_source(fresh)
+
+    def _restore_source(self, fresh):
         import modkit
         if fresh:  # another window or dcmod run may have built since we loaded (apply_code's undo passes False)
             self.reload_state(('touched', 'code_sig'))
@@ -646,13 +757,23 @@ class Manager:
                 self.log(f'  {rel} was deleted by hand - leaving it deleted')
                 plan[rel] = None
                 continue
+            try:
+                if now == modkit._expected(self, rel):
+                    continue  # the edit is already in a mod (its own copy or patch): the mods give this file again
+            except PatchError:
+                pass
             if not info['existed']:
                 raise PatchError(f'{rel} is a file a code mod adds, and it was edited by hand: rebuilding the source '
                                  f'would lose the edit. {fix}')
-            diff = modkit._diff(rel, self._applied_text(rel, info), now)
-            parsed = parse_patch(diff)
+            applied = self._applied_text(rel, info)
+            diff = modkit._diff(rel, applied, now)
             try:
-                plan[rel] = ('text', apply_hunks(read_text(b), parsed[0][2] if parsed else [], rel))
+                whole = [m.name for m in self.enabled_mods() if rel in m.source_files()]
+                if whole:
+                    raise PatchError(f'{whole[0]} replaces the whole file')
+                merged = merge_edit(read_text(b), applied, now)
+                modkit._expected(self, rel, merged)  # the enabled mods must still go on top of it
+                plan[rel] = ('text', merged)
             except PatchError as e:
                 shown = diff.splitlines()
                 shown = '\n'.join(shown[:40] + (['...'] if len(shown) > 40 else []))
@@ -680,7 +801,12 @@ class Manager:
         self.save()
 
     def apply_code(self, force=False):
-        """Returns True if the source changed (needs a build)."""
+        """Returns True if the source changed (needs a build). To build right after, hold source_lock around both, so
+        no one else applies other mods in between."""
+        with self.source_lock('applying code mods'):
+            return self._apply_code(force)
+
+    def _apply_code(self, force):
         if not os.path.isfile(os.path.join(self.chronicle, 'build.bat')):
             raise PatchError(f'Chronicle source not found at {self.chronicle} - run Setup_Chronicle.bat first')
         self.reload_state(('touched', 'code_sig'))  # another window or dcmod run may have built since we loaded
@@ -756,9 +882,10 @@ class Manager:
     # -- build / run
     def build(self, run_cmd):
         """run_cmd(args, cwd) -> exit code; streams its own output."""
-        self.log(f'Building Chronicle ({CONFIG})...')
-        # The full path: with NoDefaultCurrentDirectoryInExePath set, cmd does not look in the current folder.
-        code = run_cmd(['cmd', '/c', os.path.join(self.chronicle, 'build.bat'), CONFIG], self.chronicle)
+        with self.source_lock('building the game'):
+            self.log(f'Building Chronicle ({CONFIG})...')
+            # The full path: with NoDefaultCurrentDirectoryInExePath set, cmd does not look in the current folder.
+            code = run_cmd(['cmd', '/c', os.path.join(self.chronicle, 'build.bat'), CONFIG], self.chronicle)
         if code != 0:
             raise PatchError(f'build failed (exit code {code}) - see the log above')
         self.log('Build finished.')

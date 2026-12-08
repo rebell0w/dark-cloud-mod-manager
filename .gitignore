@@ -12,3 +12,6 @@ state.json*
 settings.json
 inbox/
 outbox/
+.source.lock*
+.release/
+.leakfix_backup_*/
