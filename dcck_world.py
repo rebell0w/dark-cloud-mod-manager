@@ -5,7 +5,7 @@
 
 Everything is served from 127.0.0.1 only. Floors are saved into a project (a mod in the mods folder)
 as datapack documents gameplay/dungeons/d<dungeon>/floor_<floor>.json; the "Dungeon Floors" code mod
-makes the game load them. Edits made to those files from outside (Claude, dcck.py) show up live.
+makes the game load them. Edits made to those files from outside (dcck.py, another editor) show up live.
 """
 import json
 import mimetypes

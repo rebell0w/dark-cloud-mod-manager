@@ -418,7 +418,7 @@ window.addEventListener('keydown', async e => {
 });
 window.addEventListener('beforeunload', e => { if (S.dirty) { e.preventDefault(); e.returnValue = ''; } });
 
-// live link: edits made from outside (Claude via the inbox, dcck.py, another window) appear here
+// live link: edits made from outside (the inbox, dcck.py, another window) appear here
 let logNext = null;
 setInterval(async () => {
   try {

@@ -123,7 +123,7 @@ class Kit:
         self.reload()
         if not self.kit.base_ready():
             self.log('First time? Press "Refresh base data" once the PC port is built (Setup_Chronicle.bat).')
-        self.log('Claude / scripts can drive this window: drop commands into ' + INBOX + ' (see dcck.py).')
+        self.log('Scripts can drive this window: drop commands into ' + INBOX + ' (see dcck.py).')
         root.after(300, self.tick)
         root.after(50, lambda: (self.body.sashpos(0, 190), self.body.sashpos(1, max(500, root.winfo_width() - 520))))
 
@@ -412,7 +412,7 @@ class Kit:
                     self.reload_keep()
         except queue.Empty:
             pass
-        # edits made from outside (Claude, the command line, another editor) show up by themselves
+        # edits made from outside (the command line, another editor) show up by themselves
         try:
             snap = self.kit.snapshot(self.project())
         except KitError:

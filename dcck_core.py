@@ -1,5 +1,5 @@
 """Dark Cloud Creation Kit - core (no GUI).  Used by the editor window AND the command line (dcck.py),
-so a person and Claude can work on the same project at the same time.
+so a person and a script can work on the same project at the same time.
 
 A project is a mod folder in the mods folder:
   mods/<Project>/mod.json
