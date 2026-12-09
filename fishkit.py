@@ -2,6 +2,7 @@
 
     pyw fishkit.py                 the editor (also: Creation Kit, "Fishing...")
     py  fishkit.py --check FILE    checks a fishing.json; exit 1 on errors
+    py  fishkit.py --sim FISH [ROD] [DRAG] [FILE]   the fight with a fish, 200 times careful and greedy, per rod
 
 It starts from the game's own fishing data (mods\\Fishing Overhaul\\defaults\\fishing.json, which the game writes
 with KZ_FISHING_EXPORT), puts the chosen mod's data\\fishing.json over it the way the game does, and saves the whole
@@ -30,6 +31,19 @@ STATS = ['boost', 'endurance', 'tenacity', 'stamina', 'battle']
 CONTEST_GOALS = ['biggest', 'length', 'points', 'rare']
 MAX_MUTATIONS, MAX_ODD, MAX_CLASSES, MAX_CONTESTS, MAX_TANK = 7, 32, 4, 8, 10
 OVERHAUL = 'Fishing Overhaul'
+TOWNS = ['Norune', 'Matataki', 'Queens', 'Muska Lacka', 'Yellow Drops']
+# The towns' villagers by name (the game's list); a request's giver named here is asked about in that town.
+VILLAGERS = {
+    'Claude': (0, 1), 'Komacho': (0, 2), 'Macho': (0, 3), 'Hag': (0, 4), 'Pike': (0, 5), 'Paige': (0, 6), 'Carl': (0, 7),
+    'Alnet': (0, 8), 'Gina': (0, 9), 'Laura': (0, 10), 'Gaffer': (0, 11), 'Renee': (0, 12), 'Mayor': (0, 13),
+    'Bunbuku': (1, 1), 'Kululu': (1, 2), 'Cacao': (1, 3), 'Couscous': (1, 4), 'Gob': (1, 5), 'Mr. Mustache': (1, 6),
+    'Pao': (1, 7), 'Kye': (1, 8), 'Momo': (1, 9), 'Ro': (1, 10), 'Annie': (1, 11),
+    'Jack': (2, 0), 'Ruty': (2, 1), 'Lana': (2, 2), 'Suzy': (2, 3), 'Joker': (2, 4), 'Basker': (2, 5), 'King': (2, 6),
+    'Stu': (2, 7), 'Jake': (2, 8), 'Yaya': (2, 9), 'Wilder': (2, 10), 'Sam': (2, 11), 'Phil': (2, 12),
+    'Chief Bonka': (3, 0), 'Jibubu': (3, 1), 'Zabo': (3, 2), 'Mikara': (3, 3), 'Nagita': (3, 4), 'Devia': (3, 5),
+    'Enga': (3, 6), 'Brooke': (3, 7), 'Gron': (3, 8), 'Toto': (3, 9), 'Gosuke': (3, 10),
+    'Amuleo': (4, 0), 'Gotch': (4, 1), 'Tomahon': (4, 2), 'Boon': (4, 3),
+}
 
 
 # ---------------------------------------------------------------- the data (no GUI)
@@ -89,6 +103,107 @@ def odds_now(data, spot, time, weather=None, season=None, lure=None):
         weights.append((s.get('fish'), max(0.0, w)))
     total = sum(w for _, w in weights)
     return [(fid, (w / total if total > 0 else 0.0)) for fid, w in weights]
+
+
+# ---------------------------------------------------------------- the fight (fishing_overhaul.cpp, FightStep)
+
+DRAGS = [0.6, 0.8, 1.0, 1.2, 1.4]
+ESCAPE, SNAP_FRAMES = 1.6, 18
+
+
+def strength_of(f, size):
+    usual, largest = (f.get('size') or [10, 20])[:2]
+    big = min(1.0, max(0.0, (size - usual) / max(0.1, largest - usual)))
+    return min(1.5, max(0.04, float(f.get('fight', 0.3)) * (0.75 + 0.5 * big)))
+
+
+def fight(strength, rod, drag, greedy, seed):
+    """One fight to its end, as the self-check's angler plays it: careful reels below 72% tension and steers against
+    runs; greedy always reels. Python's floats are doubles where the game's are floats, so a run can end differently
+    from the game's (the console's "fish sim" is the game's own); the rates agree to a few percent."""
+    rng = seed & 0xFFFFFFFF or 1
+
+    def rand():
+        nonlocal rng
+        rng ^= (rng << 13) & 0xFFFFFFFF
+        rng ^= rng >> 17
+        rng ^= (rng << 5) & 0xFFFFFFFF
+        return (rng >> 8) * (1.0 / 16777216.0)
+    line_strength, reel_speed, control = float(rod.get('line', 1)), float(rod.get('reel', 1)), float(rod.get('control', 0))
+    line, tension, stamina, running, run_dir, run_power, timer, over = 1.0, 0.25, 1.0, False, 0, 0.0, 30, 0
+    for t in range(60 * 180):
+        timer -= 1
+        if timer <= 0:
+            running = not running
+            if running:
+                run_dir = int(rand() * 3.0) - 1
+                run_power = (0.6 + 0.4 * rand()) * strength
+                timer = int(40.0 + rand() * 70.0 * (0.4 + strength))
+            else:
+                run_dir = 0
+                timer = max(25, int((110.0 - 60.0 * min(strength, 1.2)) * (0.6 + 0.8 * rand())))
+        reel = greedy or tension < 0.72
+        steer = 0.0 if greedy else -float(run_dir)
+        tired = 0.3 + 0.7 * stamina
+        pull = run_power * tired * (1.0 - 0.4 * control) if running else 0.1 * strength * tired
+        countered = running and run_dir != 0 and steer * run_dir < -0.4
+        if countered:
+            pull *= 0.45
+        elif running and run_dir != 0 and steer * run_dir > 0.4:
+            pull *= 1.25
+        if reel:
+            tension += 0.026 * pull * drag / line_strength - 0.0025
+            line -= 0.003 * reel_speed * (0.5 + 0.5 * drag) / (0.7 + strength) * max(0.0, 1.0 - 1.1 * pull)
+        else:
+            tension += (0.75 * pull * drag / line_strength - tension) * 0.04
+            line += 0.004 * pull / drag
+        tension = min(1.0, max(0.0, tension))
+        if running:
+            stamina -= (0.0022 if reel else 0.0009) * (1.7 if countered else 1.0) * drag / (0.4 + strength)
+        elif not reel:
+            stamina += 0.0005
+        stamina = min(1.0, max(0.0, stamina))
+        if tension >= 0.999:
+            over += 1
+            if over >= int(SNAP_FRAMES * line_strength):
+                return 'snapped', t + 1
+        else:
+            over = max(0, over - 2)
+        if line <= 0.0:
+            return 'landed', t + 1
+        if line >= ESCAPE:
+            return 'escaped', t + 1
+    return 'fighting', 60 * 180
+
+
+def simulate(f, size, rod, drag=1.0, greedy=False, runs=200, seed=0):
+    """(landed %, snapped %, mean seconds) of `runs` fights, seeded as the game's "fish sim"."""
+    landed = snapped = frames = 0
+    for run in range(runs):
+        end, t = fight(strength_of(f, size), rod, drag, greedy, (0x9E3779B9 * (run + 1) + seed) & 0xFFFFFFFF)
+        landed += end == 'landed'
+        snapped += end == 'snapped'
+        frames += t
+    return 100.0 * landed / runs, 100.0 * snapped / runs, frames / max(1, runs) / 60.0
+
+
+def sim_text(data, fid, rods=None, drag=1.0, runs=200):
+    f = data['fish'][str(fid)]
+    usual, largest = (f.get('size') or [10, 20])[:2]
+    lines = [f'{f.get("name")} (fight {f.get("fight", 0.3)}, magic {f.get("magic", 0)}), drag {drag}, {runs} fights each:',
+             f'{"rod":22}{"usual: careful":>16}{"greedy":>14}{"largest: careful":>19}{"greedy":>14}']
+    for i, rod in enumerate(data.get('rods', [])):
+        if rods is not None and i not in rods:
+            continue
+        cells = []
+        for size in (usual, largest):
+            c = simulate(f, size, rod, drag, False, runs, int(fid))
+            g = simulate(f, size, rod, drag, True, runs, int(fid))
+            cells.append(f'{c[0]:6.0f}% {c[2]:4.0f}s' + f'{g[0]:7.0f}% {g[1]:3.0f}%x')
+        slips = ' slips' if float(f.get('magic', 0)) > float(rod.get('magic', 0)) + 0.01 else ''
+        lines.append(f'{i:2} {rod.get("name", "?")[:19]:19}{cells[0]:>30}{cells[1]:>33}{slips}')
+    lines.append('careful: landed % and seconds; greedy: landed % and snapped % (x). "slips": its magic is more than the rod\'s.')
+    return '\n'.join(lines)
 
 
 def check(data):
@@ -153,6 +268,28 @@ def check(data):
                         errors.append(f'{where}: fish {fid}: no {group} called "{name}" ({", ".join(keys)})')
         if spot.get('fish') and all(w <= 0 for t in TIMES for _, w in odds_now(data, k, t)):
             errors.append(f'{where}: every fish has weight 0 at every hour')
+        place = spot.get('place')
+        if isinstance(place, dict):
+            nums = lambda key, n: isinstance(place.get(key), list) and len(place[key]) == n and \
+                all(isinstance(v, (int, float)) for v in place[key])
+            if not 0 <= place.get('town', -1) <= 4:
+                errors.append(f'{where}: place town must be 0-4 ({", ".join(TOWNS)})')
+            if not nums('angler', 4):
+                errors.append(f'{where}: place angler must be [x, y, z, facing] (the console\'s "fish spot" writes it)')
+            if not nums('fish_area', 4):
+                errors.append(f'{where}: place fish_area must be [min x, min z, max x, max z]')
+            elif not (place['fish_area'][0] < place['fish_area'][2] and place['fish_area'][1] < place['fish_area'][3]):
+                warnings.append(f'{where}: place fish_area is [min x, min z, max x, max z]; its mins are not below its maxes')
+            if 'water' in place and not nums('water', 2):
+                errors.append(f'{where}: place water must be [near, far], below where the angler stands (e.g. [-13, -45])')
+            if not 5 <= float(place.get('radius', 30)) <= 200:
+                errors.append(f'{where}: place radius must be 5 to 200')
+            if not spot.get('fish'):
+                errors.append(f'{where}: a placed spot needs its own fish')
+        elif place is not None:
+            errors.append(f'{where}: "place" must be an object (or left out)')
+        elif int(k) > 4:
+            warnings.append(f'{where}: no place, so nobody can fish there (spots 0-4 are the towns\' own boards)')
     for k, f in fish.items():
         if k not in swimming and k != '8':
             warnings.append(f'fish {k} ({f.get("name", "?")}) swims at no spot, so the guide does not list it')
@@ -289,6 +426,13 @@ def check(data):
             errors.append(f'{where}: "after" must be another request\'s number (-1: none)')
         if not (q.get('item', 0) > 0 or q.get('points', 0) > 0):
             warnings.append(f'{where}: gives nothing')
+        town, villager = q.get('town', -1), q.get('villager', -1)
+        if town >= 0 and villager >= 0:
+            if town > 4 or villager > 63:
+                errors.append(f'{where}: town must be 0-4 and villager 0-63 (or -1: by the giver\'s name)')
+        elif q.get('giver') not in VILLAGERS:
+            warnings.append(f'{where}: "{q.get("giver")}" is no villager the mod knows, so only the Requests page tells of it '
+                            '(give town and villager to have them ask)')
     return errors, warnings
 
 
@@ -361,6 +505,7 @@ def run_gui(mods_root=None):
             self.build_fish()
             self.build_spots()
             self.build_lists()
+            self.build_sim()
             self.fill_targets()
             self.load()
 
@@ -430,7 +575,41 @@ def run_gui(mods_root=None):
                 ''.join(f'Error: {e}\n' for e in errors) + ''.join(f'Note: {w}\n' for w in warnings)
             messagebox.showinfo('Fishing Editor - Check', text[:3000], parent=self.root)
 
+        # ---- the fight test
+        def build_sim(self):
+            tab = ttk.Frame(self.tabs, padding=6)
+            self.tabs.add(tab, text='Fight Test')
+            top = ttk.Frame(tab)
+            top.pack(fill='x')
+            ttk.Label(top, text='Fish:').pack(side='left')
+            self.sim_fish = tk.StringVar()
+            self.simbox = ttk.Combobox(top, textvariable=self.sim_fish, state='readonly', width=28)
+            self.simbox.pack(side='left', padx=4)
+            ttk.Label(top, text='Drag:').pack(side='left', padx=(12, 2))
+            self.sim_drag = tk.StringVar(value='1.0')
+            ttk.Combobox(top, textvariable=self.sim_drag, state='readonly', width=5, values=[str(d) for d in DRAGS]).pack(side='left')
+            ttk.Button(top, text='Fight 100 times with each rod', command=self.run_sim).pack(side='left', padx=12)
+            ttk.Label(tab, text='The fight as the game plays it, with each rod at +0: a careful angler (reels while the line '
+                                'is below 72% strain, steers against runs) and a greedy one (always reels). Unsaved changes count.',
+                      foreground='#555').pack(anchor='w', pady=4)
+            self.sim_out = tk.Text(tab, height=20, font=('Consolas', 9))
+            self.sim_out.pack(fill='both', expand=True)
+
+        def run_sim(self):
+            if not self.sim_fish.get():
+                return
+            fid = self.sim_fish.get().split()[0]
+            self.sim_out.delete('1.0', 'end')
+            self.sim_out.insert('end', 'Fighting...')
+            self.root.update_idletasks()
+            text = sim_text(self.data, fid, drag=float(self.sim_drag.get()), runs=100)
+            self.sim_out.delete('1.0', 'end')
+            self.sim_out.insert('end', text)
+
         def refresh_all(self):
+            self.simbox['values'] = [f'{k} {fish_name(self.data, k)}' for k in sorted(self.data['fish'], key=int)]
+            if self.simbox['values'] and not self.sim_fish.get():
+                self.sim_fish.set(self.simbox['values'][0])
             self.fill_fish()
             self.fill_spot_list()
             for name in self.lists:
@@ -560,6 +739,20 @@ def run_gui(mods_root=None):
                 ttk.Label(top, text=label).pack(side='left', padx=(12, 2))
                 ttk.Entry(top, textvariable=self.sv[key], width=12 if key == 'name' else 4).pack(side='left')
             ttk.Button(top, text='Apply', command=self.apply_spot).pack(side='left', padx=8)
+            ttk.Button(top, text='New Spot', command=self.new_spot).pack(side='left', padx=2)
+            where = ttk.Frame(tab)
+            where.pack(fill='x', pady=(6, 0))
+            self.pv = {k: tk.StringVar() for k in ('town', 'angler', 'fish_area', 'water', 'radius')}
+            ttk.Label(where, text='Place (spots 5-15, fished with Circle where the angler stands):').pack(side='left')
+            ttk.Combobox(where, textvariable=self.pv['town'], state='readonly', width=13,
+                         values=['- none -'] + [f'{i} {n}' for i, n in enumerate(TOWNS)]).pack(side='left', padx=4)
+            for key, label, width in (('angler', 'Angler x, y, z, facing', 22), ('fish_area', 'Fish swim: min x, min z, max x, max z', 24),
+                                      ('water', 'Water near, far', 8), ('radius', 'Radius', 4)):
+                ttk.Label(where, text=label).pack(side='left', padx=(8, 2))
+                ttk.Entry(where, textvariable=self.pv[key], width=width).pack(side='left')
+            ttk.Label(tab, text='In the game: stand where Toan should fish, face the water, open the console (`) and type '
+                                '"fish spot": it prints the place to copy here. "fish reload" then reads the saved file again.',
+                      foreground='#555').pack(anchor='w')
             cols = ('fish', 'weight', 'time', 'weather', 'season')
             self.spawntree = ttk.Treeview(tab, columns=cols, show='headings', selectmode='browse', height=10)
             for c, w in zip(cols, (180, 60, 260, 260, 220)):
@@ -596,6 +789,14 @@ def run_gui(mods_root=None):
             spot = self.data['spots'][k]
             for key in self.sv:
                 self.sv[key].set(str(spot.get(key, '')))
+            place = spot.get('place') if isinstance(spot.get('place'), dict) else {}
+            town = place.get('town', -1)
+            self.pv['town'].set(f'{town} {TOWNS[town]}' if 0 <= town < len(TOWNS) else '- none -')
+            nums = lambda v: ', '.join(f'{x:g}' for x in v) if isinstance(v, list) else ''
+            self.pv['angler'].set(nums(place.get('angler')))
+            self.pv['fish_area'].set(nums(place.get('fish_area')))
+            self.pv['water'].set(nums(place.get('water', [-13, -45])) if place else '')
+            self.pv['radius'].set(f'{place.get("radius", 30):g}' if place else '')
             fmt = lambda d, keys: ' '.join(f'{n[:3]} {d.get(n, 1):g}' for n in keys if float(d.get(n, 1)) != 1) or '-'
             for i, s in enumerate(spot.get('fish', [])):
                 self.spawntree.insert('', 'end', iid=str(i), values=(
@@ -617,10 +818,40 @@ def run_gui(mods_root=None):
                 spot['name'] = self.sv['name'].get().strip() or spot.get('name', '')
                 spot['count'] = int(self.sv['count'].get())
                 spot['rain_bonus'] = int(self.sv['rain_bonus'].get() or 0)
+                town = self.pv['town'].get()
+                if not town or town.startswith('-'):
+                    spot.pop('place', None)
+                else:
+                    floats = lambda key, n, fallback=None: self.floats(self.pv[key].get(), n, key, fallback)
+                    spot['place'] = {'town': int(town.split()[0]), 'angler': floats('angler', 4),
+                                     'fish_area': floats('fish_area', 4), 'water': floats('water', 2, [-13, -45]),
+                                     'radius': float(self.pv['radius'].get() or 30)}
             except ValueError as e:
                 messagebox.showerror('Fishing Editor', f'Not a number: {e}', parent=self.root)
                 return
             self.fill_spot_list()
+
+        @staticmethod
+        def floats(text, n, what, fallback=None):
+            parts = [p for p in text.replace(',', ' ').split() if p]
+            if not parts and fallback is not None:
+                return fallback
+            if len(parts) != n:
+                raise ValueError(f'{what} needs {n} numbers')
+            return [float(p) for p in parts]
+
+        def new_spot(self):
+            free = [n for n in range(5, 16) if str(n) not in self.data['spots']]
+            if not free:
+                messagebox.showinfo('Fishing Editor', 'Spots 5 to 15 are all made already.', parent=self.root)
+                return
+            k = str(free[0])
+            self.data['spots'][k] = {'name': f'New spot {k}', 'count': 4, 'rain_bonus': 0, 'fish': [],
+                                     'place': {'town': 0, 'angler': [0, 0, 0, 0], 'fish_area': [0, 0, 0, 0],
+                                               'water': [-13, -45], 'radius': 30}}
+            self.spot.set(f'{k} New spot {k}')
+            self.fill_spot_list()
+            self.status.set(f'Made spot {k}. Give it a place from the game ("fish spot" in the console) and fish, then Apply.')
 
         def edit_spawn(self, new=False):
             k = self.spot_key()
@@ -690,7 +921,9 @@ def run_gui(mods_root=None):
                                              ('colour', 'Colouring number (-1 any)', 'int'),
                                              ('time', 'Time: -1 any, 0 day, 1 evening, 2 night, 3 morning', 'int'),
                                              ('spot', 'Spot (-1 any)', 'int'), ('item', 'Game item number (0 none)', 'int'),
-                                             ('points', 'Fishing points', 'int'), ('after', 'Offered after request number (-1 at once)', 'int')]),
+                                             ('points', 'Fishing points', 'int'), ('after', 'Offered after request number (-1 at once)', 'int'),
+                                             ('town', 'Asked in town 0-4 (-1: by the giver\'s name)', 'int'),
+                                             ('villager', 'Villager number there (-1: by the name)', 'int')]),
         }
 
         def build_lists(self):
@@ -795,7 +1028,7 @@ def run_gui(mods_root=None):
                            'points': 200, 'needs': 0} if name == 'contests'
                      else {'growth': 1, 'swap_sex': False, **{k: 0 for k in STATS}} if name == 'foods'
                      else {'giver': '', 'text': '', 'fish': 0, 'min_cm': 0, 'colour': -1, 'time': -1, 'spot': -1, 'item': 0,
-                           'points': 100, 'after': -1} if name == 'quests'
+                           'points': 100, 'after': -1, 'town': -1, 'villager': -1} if name == 'quests'
                      else {'line': 1, 'reel': 1, 'sensitivity': 0.2, 'control': 0, 'magic': 0, 'evolves': [], 'legend': 1,
                            'size': 0, 'points': 1, 'price': 0, 'kinds': 0})
             values = {f[0]: self.cell(f[0], row.get(f[0], blank.get(f[0], ''))) for f in fields}
@@ -873,6 +1106,24 @@ def run_gui(mods_root=None):
 
 
 def main(argv):
+    if len(argv) >= 2 and argv[0] == '--sim':
+        mods_root = os.path.join(os.path.dirname(HERE), 'mods')
+        rest = argv[1:]
+        path = rest.pop() if rest and rest[-1].lower().endswith('.json') else None
+        data = load_json(defaults_path(mods_root))
+        if path:
+            data = merge(data, load_json(path))
+        want = rest[0].lower()
+        fid = want if want in data['fish'] else next((k for k, f in data['fish'].items()
+                                                       if f.get('name', '').lower().startswith(want)), None)
+        if fid is None:
+            print('no such fish:', rest[0])
+            return 1
+        rods = None
+        if len(rest) > 1:
+            rods = [i for i, r in enumerate(data.get('rods', [])) if rest[1] == str(i) or r.get('name', '').lower().startswith(rest[1].lower())]
+        print(sim_text(data, fid, rods, float(rest[2]) if len(rest) > 2 else 1.0))
+        return 0
     if len(argv) >= 2 and argv[0] == '--check':
         errors, warnings = check(load_json(argv[1]))
         for e in errors:
