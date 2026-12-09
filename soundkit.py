@@ -130,6 +130,12 @@ def check(data, mod_dir, lib=None):
         for name in os.listdir(os.path.join(lib, 'sound', 'banks')):
             banks[name.rsplit('-', 1)[-1].removesuffix('.sound')] = os.path.join(lib, 'sound', 'banks', name)
     tracks = music_names(data)
+    try:  # names the mod's own code plays (mod.json "music_tracks"), e.g. Beyond the Walls' btw_boss
+        with open(os.path.join(mod_dir, 'mod.json'), encoding='utf-8') as f:
+            own = {str(n).lower() for n in json.load(f).get('music_tracks', [])}
+        tracks |= own if tracks else set()  # no game list: nothing is checked anyway
+    except (OSError, ValueError, AttributeError):
+        pass
     samples, music = 0, set()
     for rel in in_mod(mod_dir):
         path = os.path.join(mod_dir, 'data', *rel.split('/'))
@@ -226,6 +232,13 @@ def _self_check():
             raise AssertionError('bank.json is not a sound')
         except ValueError:
             pass
+        shutil.copy(rec, os.path.join(mod, 'data', 'soundtrack', 'my_song.wav'))
+        assert ('error', 'soundtrack/my_song.wav: the game has no music track called my_song') in check(data, mod, lib)
+        with open(os.path.join(mod, 'mod.json'), 'w') as f:
+            json.dump({'music_tracks': ['My_Song']}, f)
+        report = check(data, mod, lib)
+        assert not any(m.startswith('soundtrack/my_song') for _, m in report), report
+        os.remove(os.path.join(mod, 'data', 'soundtrack', 'my_song.wav'))
         report = check(data, mod, lib)
         levels = {msg.split(':')[0]: lv for lv, msg in report}
         assert levels['sound/banks/e01a_c-0123456789abcdef.sound/samples/1.wav'] == 'error', report  # vag 1 unused

@@ -26,7 +26,7 @@ import soundkit
 
 ERROR, WARN, INFO = 'error', 'warning', 'info'
 META_KEYS = {'name': str, 'version': str, 'author': str, 'description': str, 'url': str,
-             'requires': list, 'load_after': list, 'incompatible': list}
+             'requires': list, 'load_after': list, 'incompatible': list, 'music_tracks': list}
 SKIP_IN_PACK = ('_off', '__pycache__', '.git', '.dcck')
 SOURCE_ROOTS = ('port/src', 'port/include', 'ps2', 'tools', 'port/CMakeLists.txt', 'CMakeLists.txt')
 SOURCE_EXT = ('.c', '.cc', '.cpp', '.h', '.hpp', '.inl', '.txt', '.cmake', '.json', '.glsl', '.vert', '.frag', '.py')
