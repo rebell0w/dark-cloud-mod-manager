@@ -16,6 +16,7 @@ import texlib  # noqa: E402
 import modkit  # noqa: E402
 import modelkit as modelkit_mod  # noqa: E402
 import soundkit as soundkit_mod  # noqa: E402
+import modelswap_page  # noqa: E402
 
 NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
 
@@ -47,6 +48,7 @@ class App:
         self.logbox.pack(fill='both', expand=True)
 
         self._mods_tab()
+        self._model_swap_tab()
         self._textures_tab()
         self._pcsx2_tab()
         self._settings_tab()
@@ -79,6 +81,8 @@ class App:
                     self.tex_fill()
                 elif kind == 'error':
                     messagebox.showerror('Dark Cloud Mod Manager', val)
+                elif kind == 'call':  # a background job's follow-up, run on the window's thread
+                    val()
         except queue.Empty:
             pass
         self.root.after(100, self._pump)
@@ -399,6 +403,12 @@ class App:
         win.focus_set()
 
     # ------------------------------------------------------------ PC port mods
+    def _model_swap_tab(self):
+        """The Model Swap mod's page, when that mod is in the mods folder."""
+        self.model_swap = None
+        if os.path.isfile(os.path.join(self.mgr.settings['mods'], 'Model Swap', 'tools', 'model_swap.py')):
+            self.model_swap = modelswap_page.ModelSwapPage(self, self.nb)
+
     def _mods_tab(self):
         f = ttk.Frame(self.nb, padding=8)
         self.nb.add(f, text='  PC Port Mods  ')
@@ -474,6 +484,8 @@ class App:
         self.mgr.save()
         self.show_details()
         self._load_pnach()
+        if getattr(self, 'model_swap', None):
+            self.model_swap.refresh()
 
     def show_details(self):
         mid = self.selected()
