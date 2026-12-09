@@ -238,17 +238,33 @@ def additions_in_mod(mod_dir):
     return sorted(out)
 
 
+def _whole_gltf(scn_rel):
+    """A whole model file's published glTF (opdat/toan/t0101.mds -> t0101.gltf): its one scene is at byte 0."""
+    return os.path.splitext(scn_rel)[0] + '.gltf'
+
+
 def _added_meshes(mod_dir, game_rel):
-    """Mesh names the mod's add.json files draw from the .mod.gltf of `game_rel` (a scene's published glTF)."""
+    """Mesh names the mod's add.json files draw from the .mod.gltf of `game_rel` (a scene's published glTF, or a
+    whole model file's, whose scene is 0)."""
     m = _SCENE.match(game_rel)
-    if not m:
-        return set()
-    try:
-        with open(os.path.join(mod_dir, 'data', *(m.group(1) + ADD).split('/')), encoding='utf-8') as f:
-            objects = json.load(f).get('objects', [])
-    except (OSError, ValueError, AttributeError):
-        return set()
-    return {o.get('mesh') for o in objects if isinstance(o, dict) and o.get('scene') == int(m.group(2)) and o.get('mesh')}
+    if m:
+        adds, scene = [m.group(1) + ADD], int(m.group(2))
+    else:  # <name>.gltf of a whole model file: its <name>.<ext>.add.json
+        stem = game_rel[:-len('.gltf')]
+        folder = os.path.join(mod_dir, 'data', *os.path.dirname(stem).split('/'))
+        prefix = os.path.basename(stem) + '.'
+        adds = [f'{os.path.dirname(stem)}/{f}' for f in (os.listdir(folder) if os.path.isdir(folder) else [])
+                if f.startswith(prefix) and f.endswith(ADD) and '.' not in f[len(prefix):-len(ADD)]]
+        scene = 0
+    meshes = set()
+    for add in adds:
+        try:
+            with open(os.path.join(mod_dir, 'data', *add.split('/')), encoding='utf-8') as f:
+                objects = json.load(f).get('objects', [])
+        except (OSError, ValueError, AttributeError):
+            continue
+        meshes |= {o.get('mesh') for o in objects if isinstance(o, dict) and o.get('scene') == scene and o.get('mesh')}
+    return meshes
 
 
 def check_additions(data, mod_dir):
@@ -273,11 +289,14 @@ def check_additions(data, mod_dir):
         for i, o in enumerate(doc['objects']):
             what = f'{rel}: object {i + 1}' + (f' ({o.get("name")})' if isinstance(o, dict) and o.get('name') else '')
             scene = o.get('scene') if isinstance(o, dict) else None
+            # a whole model file (published as <name>.gltf, not per offset) has its one scene at byte 0
+            whole = scene == 0 and not own and os.path.isfile(os.path.join(data, *_whole_gltf(scn_rel).split('/')))
             if not isinstance(scene, int) or isinstance(scene, bool) or not (
                     scene_objects(root, scn_rel, scene) if own
-                    else os.path.isfile(os.path.join(data, *f'{scn_rel}.offset_{scene}.gltf'.split('/')))):
+                    else whole or os.path.isfile(os.path.join(data, *f'{scn_rel}.offset_{scene}.gltf'.split('/')))):
                 out.append(('error', f'{what}: "scene" must be the byte offset of one of the file\'s scenes '
-                                     '(the number in its published <file>.offset_<n>.gltf)'))
+                                     '(the number in its published <file>.offset_<n>.gltf; 0 for a whole model '
+                                     'file published as <name>.gltf)'))
                 continue
             names = [n for n, _, _ in scene_objects(root, scn_rel, scene) or []]
             matrix = o.get('matrix')
@@ -295,7 +314,8 @@ def check_additions(data, mod_dir):
                 # The scene's bundle beside it: the game's maps are published per offset. A mod's own map keeps its
                 # bundles in <map>.assets/. shortcut: for those, any of the map's .mod.gltf files counts, not just the
                 # scene's own (that needs the manifest's offset -> member map); look it up if a wrong pick matters.
-                gltfs = [os.path.join(mod_dir, 'data', *f'{scn_rel}.offset_{scene}{SUFFIX}'.split('/'))]
+                published = _whole_gltf(scn_rel) if whole else f'{scn_rel}.offset_{scene}.gltf'
+                gltfs = [os.path.join(mod_dir, 'data', *(published[:-len('.gltf')] + SUFFIX).split('/'))]
                 assets = os.path.join(mod_dir, 'data', *f'{scn_rel}.assets'.split('/'))
                 if own and os.path.isdir(assets):
                     gltfs = [os.path.join(assets, f) for f in sorted(os.listdir(assets)) if f.endswith(SUFFIX)]
