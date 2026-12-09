@@ -24,7 +24,11 @@ SEASONS = ['spring', 'summer', 'autumn', 'winter']
 GOALS = ['kinds', 'legends', 'catches', 'fish', 'all']
 MODELS = ['Bobo', 'Gobbler', 'Nonky', 'Kaji', 'Baku Baku', 'Mardan Garayan', 'Gummy', 'Niler', 'Umadakara (unused)',
           'Umadakara', 'Tarton', 'Piccoly', 'Bon', 'Hamahama', 'Negie', 'Den', 'Heela', 'Baron Garayan']
-MAX_FISH, MAX_RODS, MAX_LURES, MAX_PRIZES, MAX_SLOTS = 46, 8, 16, 32, 6
+MAX_FISH, MAX_RODS, MAX_LURES, MAX_PRIZES, MAX_SLOTS = 64, 12, 16, 32, 6
+MAX_QUESTS, ROD_LEVELS = 32, 5
+STATS = ['boost', 'endurance', 'tenacity', 'stamina', 'battle']
+CONTEST_GOALS = ['biggest', 'length', 'points', 'rare']
+MAX_MUTATIONS, MAX_ODD, MAX_CLASSES, MAX_CONTESTS, MAX_TANK = 7, 32, 4, 8, 10
 OVERHAUL = 'Fishing Overhaul'
 
 
@@ -41,7 +45,8 @@ def load_json(path):
 
 def merge(base, top):
     """`top` over `base` as the game reads a fishing.json over its defaults: fish and spots by number, field by
-    field; rods, lures, prizes and ranks as whole lists (rods and ranks only when not empty)."""
+    field; rods, lures, prizes, ranks, mutations, odd catches, races, contests and quests as whole lists (rods, ranks
+    and races only when not empty); foods by bait, field by field."""
     out = copy.deepcopy(base)
     out.setdefault('fish', {})
     out.setdefault('spots', {})
@@ -51,8 +56,14 @@ def merge(base, top):
         for k, v in (top.get(key) or {}).items():
             if isinstance(v, dict):
                 out[key].setdefault(str(int(k)), {}).update(copy.deepcopy(v))
-    for key in ('rods', 'lures', 'prizes', 'ranks'):
-        if isinstance(top.get(key), list) and (top[key] or key in ('lures', 'prizes')):
+    for key in ('rods', 'lures', 'prizes', 'ranks', 'mutations', 'odd_catches', 'races', 'contests', 'quests'):
+        if isinstance(top.get(key), list) and (top[key] or key not in ('rods', 'ranks', 'races')):
+            out[key] = copy.deepcopy(top[key])
+    for bait, v in (top.get('foods') or {}).items():
+        if isinstance(v, dict):
+            out.setdefault('foods', {}).setdefault(bait, {}).update(copy.deepcopy(v))
+    for key in ('tank', 'rod_levels'):
+        if key in top:
             out[key] = copy.deepcopy(top[key])
     return out
 
@@ -110,6 +121,13 @@ def check(data):
                 errors.append(f'{where}: no bait called "{b}"')
             elif not 0 <= float(v) <= 1:
                 errors.append(f'{where}: bait {b} must be 0 to 1')
+        tint = f.get('tint', [0, 0, 0])
+        if not (isinstance(tint, list) and len(tint) == 3 and all(0 <= x <= 255 for x in tint)):
+            errors.append(f'{where}: tint must be three numbers 0-255')
+        if not 0 <= float(f.get('magic', 0)) <= 1:
+            errors.append(f'{where}: magic must be 0 to 1')
+        if not 0.1 <= float(f.get('heft', 12)) <= 1000:
+            errors.append(f'{where}: heft must be 0.1 to 1000 (kg at 100cm)')
         if not any(float(v) > 0 for v in bait.values()) and k != '8':  # 8: the game's unused Umadakara
             warnings.append(f'{where}: takes no bait, so it never bites')
     swimming = set()
@@ -145,9 +163,38 @@ def check(data):
         errors.append(f'at most {MAX_RODS} rods')
     if rods and int(rods[0].get('price', 0)) != 0:
         warnings.append('the first rod is free whatever its price says')
+    grown = set()
     for i, r in enumerate(rods):
+        where = f'rod {i} ({r.get("name")})'
         if not 0.5 <= float(r.get('line', 1)) <= 3 or not 0.5 <= float(r.get('reel', 1)) <= 3:
-            errors.append(f'rod {i} ({r.get("name")}): line and reel must be 0.5 to 3')
+            errors.append(f'{where}: line and reel must be 0.5 to 3')
+        for key in ('sensitivity', 'control', 'magic'):
+            if not 0 <= float(r.get(key, 0)) <= 1:
+                errors.append(f'{where}: {key} must be 0 to 1')
+        if int(r.get('price', 0)) < -1:
+            errors.append(f'{where}: price must be 0 or more, or -1 (not sold: it only grows from another rod)')
+        for e in r.get('evolves', []):
+            if not 0 <= e.get('rod', -1) < len(rods) or e.get('rod') == i:
+                errors.append(f'{where}: grows into rod {e.get("rod")}, which is not another rod')
+            if not 0 <= e.get('level', ROD_LEVELS) <= ROD_LEVELS:
+                errors.append(f'{where}: grows at a level 0 to {ROD_LEVELS}')
+            if e.get('fish', -1) != -1 and str(e.get('fish')) not in fish:
+                errors.append(f'{where}: grows after fish {e.get("fish")}, which is not in the fish list')
+            grown.add(e.get('rod'))
+        if len(r.get('evolves', [])) > 4:
+            errors.append(f'{where}: at most 4 rods to grow into (the rest are skipped)')
+    given_rods = {p.get('rod', -1) for p in data.get('prizes', [])}
+    for i, r in enumerate(rods):
+        if i > 0 and int(r.get('price', 0)) < 0 and i not in grown and i not in given_rods:
+            warnings.append(f'rod {i} ({r.get("name")}): not sold, and no rod grows into it and no prize gives it')
+    best_magic = max([float(r.get('magic', 0)) for r in rods] or [0])
+    for k, f in fish.items():
+        if float(f.get('magic', 0)) > best_magic + 0.01:
+            warnings.append(f'fish {k} ({f.get("name")}): its magic is more than any rod has, so it always slips the hook')
+    levels = data.get('rod_levels', [10, 30, 60, 100, 160])
+    if not (isinstance(levels, list) and len(levels) == ROD_LEVELS and all(isinstance(x, int) and x > 0 for x in levels)
+            and levels == sorted(set(levels))):
+        errors.append(f'rod_levels must be {ROD_LEVELS} whole numbers, each more than the last (experience for +1 .. +{ROD_LEVELS})')
     if len(lures) > MAX_LURES:
         errors.append(f'at most {MAX_LURES} lures')
     for i, lure in enumerate(lures):
@@ -177,6 +224,71 @@ def check(data):
     kinds = [int(r.get('kinds', 0)) for r in data.get('ranks', [])]
     if kinds != sorted(kinds):
         errors.append('ranks must go from the fewest kinds of fish to the most')
+    spots = data.get('spots', {})
+    muts = data.get('mutations', [])
+    if len(muts) > MAX_MUTATIONS:
+        errors.append(f'at most {MAX_MUTATIONS} colourings (mutations)')
+    for i, m in enumerate(muts):
+        tint = m.get('tint', [0, 0, 0])
+        if not (isinstance(tint, list) and len(tint) == 3 and all(0 <= x <= 255 for x in tint)):
+            errors.append(f'colouring {i} ({m.get("name")}): tint must be three numbers 0-255')
+    if sum(m.get('chance', 0) for m in muts) > 0.5:
+        warnings.append('the colourings together come on more than half the fish: rare no more')
+    odd = data.get('odd_catches', [])
+    if len(odd) > MAX_ODD:
+        errors.append(f'at most {MAX_ODD} odd catches')
+    for i, o in enumerate(odd):
+        if o.get('spot', -1) != -1 and str(o.get('spot')) not in spots:
+            errors.append(f'odd catch {i} ({o.get("name")}): there is no spot {o.get("spot")} (-1: anywhere)')
+        if not (o.get('item', 0) > 0 or o.get('points', 0) > 0 or o.get('rumour')):
+            warnings.append(f'odd catch {i} ({o.get("name")}): gives nothing')
+    for bait in (data.get('foods') or {}):
+        if bait not in BAITS:
+            errors.append(f'foods: "{bait}" is not a bait ({", ".join(BAITS)})')
+    races = data.get('races', [])
+    if len(races) > MAX_CLASSES:
+        errors.append(f'at most {MAX_CLASSES} race classes')
+    for i, r in enumerate(races):
+        if not 1 <= r.get('level', 25) <= 100:
+            errors.append(f'race {i} ({r.get("name")}): level must be 1 to 100')
+        if len(r.get('rivals', [])) < 5:
+            warnings.append(f'race {i} ({r.get("name")}): fewer than 5 rivals; the rest race as "?"')
+    contests = data.get('contests', [])
+    if len(contests) > MAX_CONTESTS:
+        errors.append(f'at most {MAX_CONTESTS} contests')
+    for i, c in enumerate(contests):
+        where = f'contest {i} ({c.get("name")})'
+        if c.get('spot', 0) != -1 and str(c.get('spot', 0)) not in spots:
+            errors.append(f'{where}: there is no spot {c.get("spot")} (-1: any)')
+        if c.get('goal', 'biggest') not in CONTEST_GOALS:
+            errors.append(f'{where}: goal must be one of {", ".join(CONTEST_GOALS)}')
+        time = c.get('time', {})
+        if any(t not in TIMES for t in time) or (time and not any(v > 0 for v in time.values())):
+            errors.append(f'{where}: time must name some of {", ".join(TIMES)}')
+        if not c.get('rivals'):
+            warnings.append(f'{where}: no rivals, so any catch wins')
+    if not 1 <= data.get('tank', MAX_TANK) <= MAX_TANK:
+        errors.append(f'tank must be 1 to {MAX_TANK}')
+    quests = data.get('quests', [])
+    if len(quests) > MAX_QUESTS:
+        errors.append(f'at most {MAX_QUESTS} villager requests')
+    for i, q in enumerate(quests):
+        where = f'request {i} ({q.get("giver")})'
+        if q.get('fish', 0) != -1 and str(q.get('fish', 0)) not in fish:
+            errors.append(f'{where}: fish {q.get("fish")} is not in the fish list (-1: any fish)')
+        elif q.get('fish', 0) != -1 and str(q.get('fish', 0)) not in swimming:
+            warnings.append(f'{where}: fish {q.get("fish")} swims at no spot, so no one can do it')
+        if not -1 <= q.get('colour', -1) < len(muts):
+            errors.append(f'{where}: there is no colouring {q.get("colour")} (-1: any)')
+        if not -1 <= q.get('time', -1) <= 3:
+            errors.append(f'{where}: time must be -1 (any) or 0-3 ({", ".join(TIMES)})')
+        if q.get('spot', -1) != -1 and str(q.get('spot')) not in spots:
+            errors.append(f'{where}: there is no spot {q.get("spot")} (-1: any)')
+        after = q.get('after', -1)
+        if after != -1 and not (0 <= after < len(quests) and after != i):
+            errors.append(f'{where}: "after" must be another request\'s number (-1: none)')
+        if not (q.get('item', 0) > 0 or q.get('points', 0) > 0):
+            warnings.append(f'{where}: gives nothing')
     return errors, warnings
 
 
@@ -328,9 +440,9 @@ def run_gui(mods_root=None):
         def build_fish(self):
             tab = ttk.Frame(self.tabs, padding=6)
             self.tabs.add(tab, text='Fish')
-            cols = ('id', 'name', 'looks', 'size', 'points', 'fight', 'legend')
+            cols = ('id', 'name', 'looks', 'size', 'points', 'fight', 'magic', 'legend')
             self.fishtree = ttk.Treeview(tab, columns=cols, show='headings', selectmode='browse', height=20)
-            for c, w in zip(cols, (40, 150, 130, 80, 90, 50, 60)):
+            for c, w in zip(cols, (40, 150, 130, 80, 90, 50, 50, 60)):
                 self.fishtree.heading(c, text=c.title())
                 self.fishtree.column(c, width=w, anchor='w')
             self.fishtree.pack(side='left', fill='both', expand=True)
@@ -339,7 +451,9 @@ def run_gui(mods_root=None):
             form.pack(side='left', fill='y')
             self.fv = {}
             rows = [('name', 'Name'), ('looks_like', 'Looks like'), ('usual', 'Usual size'), ('largest', 'Largest size'),
-                    ('pmin', 'Points, least'), ('pmax', 'Points, most'), ('fight', 'Fight (0 a minnow, 1 a legend, max 1.5)')]
+                    ('pmin', 'Points, least'), ('pmax', 'Points, most'), ('fight', 'Fight (0 a minnow, 1 a legend, max 1.5)'),
+                    ('tint', 'Tint: red, green, blue (0-255)'), ('magic', 'Magic (0-1: rods with less lose it)'),
+                    ('heft', 'Heft (kg at 100cm)')]
             for r, (key, label) in enumerate(rows):
                 ttk.Label(form, text=label).grid(row=r, column=0, sticky='w', pady=2)
                 var = tk.StringVar()
@@ -375,7 +489,7 @@ def run_gui(mods_root=None):
                 self.fishtree.insert('', 'end', iid=k, values=(
                     k, f.get('name', ''), MODELS[like] if isinstance(like, int) and 0 <= like < 18 else '?',
                     '{}-{}'.format(*f.get('size', ['?', '?'])), '{}-{}'.format(*f.get('points', ['?', '?'])),
-                    f.get('fight', ''), 'yes' if f.get('legend') else ''))
+                    f.get('fight', ''), f.get('magic', 0) or '', 'yes' if f.get('legend') else ''))
             if select is not None and self.fishtree.exists(select):
                 self.fishtree.selection_set(select)
                 self.fishtree.see(select)
@@ -389,7 +503,8 @@ def run_gui(mods_root=None):
             size, pts = f.get('size', [10, 20]), f.get('points', [10, 30])
             for key, val in (('name', f.get('name', '')), ('looks_like', f'{like} {MODELS[like]}' if 0 <= like < 18 else ''),
                              ('usual', size[0]), ('largest', size[1]), ('pmin', pts[0]), ('pmax', pts[1]),
-                             ('fight', f.get('fight', 0.3))):
+                             ('fight', f.get('fight', 0.3)), ('tint', ', '.join(f'{x:g}' for x in f.get('tint', [0, 0, 0]))),
+                             ('magic', f.get('magic', 0)), ('heft', f.get('heft', 12))):
                 self.fv[key].set(str(val))
             self.legend.set(bool(f.get('legend')))
             bait = {k.lower(): v for k, v in (f.get('bait') or {}).items()}
@@ -407,6 +522,9 @@ def run_gui(mods_root=None):
                 f['size'] = [float(self.fv['usual'].get()), float(self.fv['largest'].get())]
                 f['points'] = [int(self.fv['pmin'].get()), int(self.fv['pmax'].get())]
                 f['fight'] = float(self.fv['fight'].get())
+                f['tint'] = [float(x) for x in self.fv['tint'].get().replace(' ', '').split(',') if x] or [0, 0, 0]
+                f['magic'] = float(self.fv['magic'].get() or 0)
+                f['heft'] = float(self.fv['heft'].get() or 12)
                 f['legend'] = self.legend.get()
                 f['bait'] = {b: float(v.get()) for b, v in self.baitv.items() if float(v.get() or 0) > 0}
             except (ValueError, IndexError) as e:
@@ -416,7 +534,7 @@ def run_gui(mods_root=None):
             self.status.set(f'Changed {f["name"]} (not saved yet).')
 
         def new_fish(self):
-            free = [i for i in range(23, MAX_FISH) if str(i) not in self.data['fish']]
+            free = [i for i in range(55, MAX_FISH) if str(i) not in self.data['fish']]  # 0-54: the mod's own
             if not free:
                 messagebox.showerror('Fishing Editor', f'All {MAX_FISH} fish numbers are used.', parent=self.root)
                 return
@@ -540,8 +658,11 @@ def run_gui(mods_root=None):
 
         # ---- rods, lures, prizes, ranks: lists of rows
         LISTS = {
-            'rods': ('Rods', [('name', 'Name', 'str'), ('price', 'Price (fishing points)', 'int'),
-                              ('line', 'Line strength (1 = the first rod)', 'float'), ('reel', 'Reel speed', 'float')]),
+            'rods': ('Rods', [('name', 'Name', 'str'), ('price', 'Price (fishing points; -1 not sold)', 'int'),
+                              ('line', 'Line strength (1 = the first rod)', 'float'), ('reel', 'Reel speed', 'float'),
+                              ('sensitivity', 'Sensitivity (0-1)', 'float'), ('control', 'Control (0-1)', 'float'),
+                              ('magic', 'Magic (0-1)', 'float'),
+                              ('evolves', 'Grows into, as rod@level or rod@level:fish, ...', 'str')]),
             'lures': ('Lures', [('name', 'Name', 'str'), ('legend', 'Legends times', 'float'),
                                 ('size', 'Bigger fish (0-1)', 'float'), ('points', 'Points times', 'float'),
                                 ('fish', 'Fish times, as id:times, ...', 'str')]),
@@ -549,6 +670,27 @@ def run_gui(mods_root=None):
                                   ('item', 'Game item number (0 none)', 'int'), ('lure', 'Lure number (-1 none)', 'int'),
                                   ('rod', 'Rod number (-1 none)', 'int'), ('points', 'Fishing points', 'int')]),
             'ranks': ('Ranks', [('name', 'Name', 'str'), ('kinds', 'Kinds of fish caught', 'int')]),
+            'mutations': ('Rare colourings', [('name', 'Name', 'str'), ('chance', 'Chance per fish (0.01 = 1%)', 'float'),
+                                              ('tint', 'Tint: red, green, blue (0-255)', 'str'), ('points', 'Points times', 'float')]),
+            'odd_catches': ('Odd catches (not fish)', [('name', 'Name', 'str'), ('chance', 'Chance per bite (0.01 = 1%)', 'float'),
+                                                       ('spot', 'Spot (-1 anywhere)', 'int'), ('item', 'Game item number (0 none)', 'int'),
+                                                       ('points', 'Fishing points', 'int'), ('rumour', 'Tells a legend\'s rumour', 'bool')]),
+            'foods': ('Aquarium foods (each bait)', [('bait', 'Bait', 'str')] + [(k, k.title() + ' +/-', 'int') for k in STATS]
+                      + [('growth', 'Growth', 'int'), ('swap_sex', 'Turns its sex', 'bool')]),
+            'races': ('Fish race classes', [('name', 'Name', 'str'), ('level', 'Rivals\' level (1-100)', 'int'),
+                                            ('points', 'Points to the winner', 'int'), ('item', 'Item to the first winner (0 none)', 'int'),
+                                            ('rivals', 'Rivals, as name, name, ...', 'str')]),
+            'contests': ('Fishing contests', [('name', 'Name', 'str'), ('spot', 'Spot (-1 any)', 'int'),
+                                              ('time', 'Times, as day, evening, night, morning', 'str'), ('goal', 'Goal', CONTEST_GOALS),
+                                              ('catches', 'Fish to land', 'int'), ('rivals', 'Rivals, as name:skill (0-1), ...', 'str'),
+                                              ('item', 'Item to the first winner (0 none)', 'int'), ('points', 'Points to each winner', 'int'),
+                                              ('needs', 'Other contests won before it opens', 'int')]),
+            'quests': ('Villager requests', [('giver', 'Who asks', 'str'), ('text', 'What they say', 'str'),
+                                             ('fish', 'Fish (-1 any)', 'int'), ('min_cm', 'At least this long (cm, 0 any)', 'int'),
+                                             ('colour', 'Colouring number (-1 any)', 'int'),
+                                             ('time', 'Time: -1 any, 0 day, 1 evening, 2 night, 3 morning', 'int'),
+                                             ('spot', 'Spot (-1 any)', 'int'), ('item', 'Game item number (0 none)', 'int'),
+                                             ('points', 'Fishing points', 'int'), ('after', 'Offered after request number (-1 at once)', 'int')]),
         }
 
         def build_lists(self):
@@ -557,7 +699,14 @@ def run_gui(mods_root=None):
             self.tabs.add(tackle, text='Tackle')
             prizes = ttk.Frame(self.tabs, padding=6)
             self.tabs.add(prizes, text='Prizes and Ranks')
-            for name, parent in (('rods', tackle), ('lures', tackle), ('prizes', prizes), ('ranks', prizes)):
+            tank = ttk.Frame(self.tabs, padding=6)
+            self.tabs.add(tank, text='Aquarium and Races')
+            odd = ttk.Frame(self.tabs, padding=6)
+            self.tabs.add(odd, text='Colourings, Odd Catches, Contests')
+            quests = ttk.Frame(self.tabs, padding=6)
+            self.tabs.add(quests, text='Requests')
+            for name, parent in (('rods', tackle), ('lures', tackle), ('prizes', prizes), ('ranks', prizes), ('foods', tank),
+                                 ('races', tank), ('mutations', odd), ('odd_catches', odd), ('contests', odd), ('quests', quests)):
                 title, fields = self.LISTS[name]
                 box = ttk.LabelFrame(parent, text=title, padding=4)
                 box.pack(fill='both', expand=True, pady=4)
@@ -570,32 +719,85 @@ def run_gui(mods_root=None):
                 tree.bind('<Double-1>', lambda e, n=name: self.edit_row(n))
                 bar = ttk.Frame(box)
                 bar.pack(side='left', fill='y', padx=4)
-                ttk.Button(bar, text='Add...', command=lambda n=name: self.edit_row(n, new=True)).pack(fill='x', pady=1)
+                if name != 'foods':  # one row per bait, always
+                    ttk.Button(bar, text='Add...', command=lambda n=name: self.edit_row(n, new=True)).pack(fill='x', pady=1)
                 ttk.Button(bar, text='Edit...', command=lambda n=name: self.edit_row(n)).pack(fill='x', pady=1)
-                ttk.Button(bar, text='Remove', command=lambda n=name: self.remove_row(n)).pack(fill='x', pady=1)
-                ttk.Button(bar, text='Up', command=lambda n=name: self.move_row(n, -1)).pack(fill='x', pady=1)
-                ttk.Button(bar, text='Down', command=lambda n=name: self.move_row(n, 1)).pack(fill='x', pady=1)
+                if name != 'foods':
+                    ttk.Button(bar, text='Remove', command=lambda n=name: self.remove_row(n)).pack(fill='x', pady=1)
+                    ttk.Button(bar, text='Up', command=lambda n=name: self.move_row(n, -1)).pack(fill='x', pady=1)
+                    ttk.Button(bar, text='Down', command=lambda n=name: self.move_row(n, 1)).pack(fill='x', pady=1)
                 self.lists[name] = tree
+            row = ttk.Frame(tank)
+            row.pack(fill='x', pady=4)
+            ttk.Label(row, text=f'Aquarium places (1-{MAX_TANK}):').pack(side='left')
+            self.tank = tk.StringVar()
+            box = ttk.Spinbox(row, from_=1, to=MAX_TANK, textvariable=self.tank, width=5,
+                              command=lambda: self.data.__setitem__('tank', int(self.tank.get())))
+            box.pack(side='left', padx=4)
+            box.bind('<FocusOut>', lambda e: self.tank.get().isdigit() and self.data.__setitem__('tank', int(self.tank.get())))
+            row = ttk.Frame(tackle)
+            row.pack(fill='x', pady=4)
+            ttk.Label(row, text=f'Rod experience for +1 .. +{ROD_LEVELS} (a catch gives 1 + fight x 10):').pack(side='left')
+            self.levels = tk.StringVar()
+            entry = ttk.Entry(row, textvariable=self.levels, width=24)
+            entry.pack(side='left', padx=4)
+            entry.bind('<FocusOut>', lambda e: self.set_levels())
+
+        def set_levels(self):
+            try:
+                self.data['rod_levels'] = [int(x) for x in self.levels.get().replace(' ', '').split(',') if x]
+            except ValueError:
+                messagebox.showerror('Fishing Editor', 'Rod experience: whole numbers, as 10, 30, 60, 100, 160', parent=self.root)
 
         @staticmethod
         def cell(key, v):
             if key == 'fish' and isinstance(v, dict):
                 return ', '.join(f'{k}:{x:g}' for k, x in v.items())
+            if key == 'tint' and isinstance(v, list):
+                return ', '.join(f'{x:g}' for x in v)
+            if key == 'time' and isinstance(v, dict):
+                return ', '.join(t for t in TIMES if v.get(t, 0) > 0)
+            if key == 'evolves' and isinstance(v, list):
+                return ', '.join(f'{e.get("rod")}@{e.get("level", ROD_LEVELS)}' + (f':{e["fish"]}' if e.get('fish', -1) >= 0 else '')
+                                 for e in v)
+            if key == 'rivals' and isinstance(v, list):
+                return ', '.join(f'{r.get("name")}:{r.get("skill", 0.5):g}' if isinstance(r, dict) else str(r) for r in v)
             return '' if v is None else str(v)
+
+        def rows_of(self, name):
+            """The list a table shows; foods (an object keyed by bait) as a row per bait."""
+            if name == 'foods':
+                foods = self.data.setdefault('foods', {})
+                return [dict(foods.get(b, {}), bait=b) for b in BAITS]
+            return self.data.setdefault(name, [])
 
         def fill_list(self, name):
             tree, fields = self.lists[name], self.LISTS[name][1]
             tree.delete(*tree.get_children())
-            for i, row in enumerate(self.data.setdefault(name, [])):
+            for i, row in enumerate(self.rows_of(name)):
                 tree.insert('', 'end', iid=str(i), values=[i] + [self.cell(f[0], row.get(f[0])) for f in fields])
+            if name == 'foods':
+                self.tank.set(str(self.data.get('tank', MAX_TANK)))
+            if name == 'rods':
+                self.levels.set(', '.join(str(x) for x in self.data.get('rod_levels', [10, 30, 60, 100, 160])))
 
         def edit_row(self, name, new=False):
-            rows, fields = self.data.setdefault(name, []), self.LISTS[name][1]
+            rows, fields = self.rows_of(name), self.LISTS[name][1]
             sel = self.lists[name].selection()
             if not new and not sel:
                 return
             row = {} if new else rows[int(sel[0])]
-            blank = {'goal': 'kinds', 'count': 1, 'fish': -1, 'item': 0, 'lure': -1, 'rod': -1, 'points': 0}                 if name == 'prizes' else {'line': 1, 'reel': 1, 'legend': 1, 'size': 0, 'points': 1, 'price': 0, 'kinds': 0}
+            blank = ({'goal': 'kinds', 'count': 1, 'fish': -1, 'item': 0, 'lure': -1, 'rod': -1, 'points': 0} if name == 'prizes'
+                     else {'chance': 0.005, 'tint': [0, 0, 0], 'points': 2} if name == 'mutations'
+                     else {'chance': 0.01, 'spot': -1, 'item': 0, 'points': 0, 'rumour': False} if name == 'odd_catches'
+                     else {'level': 25, 'points': 100, 'item': 0, 'rivals': []} if name == 'races'
+                     else {'spot': 0, 'time': {t: 1 for t in TIMES}, 'goal': 'biggest', 'catches': 5, 'rivals': [], 'item': 0,
+                           'points': 200, 'needs': 0} if name == 'contests'
+                     else {'growth': 1, 'swap_sex': False, **{k: 0 for k in STATS}} if name == 'foods'
+                     else {'giver': '', 'text': '', 'fish': 0, 'min_cm': 0, 'colour': -1, 'time': -1, 'spot': -1, 'item': 0,
+                           'points': 100, 'after': -1} if name == 'quests'
+                     else {'line': 1, 'reel': 1, 'sensitivity': 0.2, 'control': 0, 'magic': 0, 'evolves': [], 'legend': 1,
+                           'size': 0, 'points': 1, 'price': 0, 'kinds': 0})
             values = {f[0]: self.cell(f[0], row.get(f[0], blank.get(f[0], ''))) for f in fields}
             d = RowDialog(self.root, title=self.LISTS[name][0], fields=fields, values=values)
             if d.result is None:
@@ -608,6 +810,36 @@ def run_gui(mods_root=None):
                         k, x = part.split(':', 1)
                         boosts[str(int(k))] = float(x)
                 out['fish'] = boosts
+            try:
+                if name == 'mutations':
+                    out['tint'] = [float(x) for x in str(out.get('tint', '')).replace(' ', '').split(',') if x]
+                if name == 'races':
+                    out['rivals'] = [r.strip() for r in str(out.get('rivals', '')).split(',') if r.strip()]
+                if name == 'rods':
+                    evolves = []
+                    for part in str(out.get('evolves', '')).replace(' ', '').split(','):
+                        if '@' in part:
+                            rod, _, rest = part.partition('@')
+                            level, _, fish = rest.partition(':')
+                            evolves.append({'rod': int(rod), 'level': int(level), 'fish': int(fish) if fish else -1})
+                    out['evolves'] = evolves
+                if name == 'contests':
+                    out['time'] = {t.strip(): 1 for t in str(out.get('time', '')).split(',') if t.strip()}
+                    rivals = []
+                    for part in str(out.get('rivals', '')).split(','):
+                        if part.strip():
+                            who, _, skill = part.partition(':')
+                            rivals.append({'name': who.strip(), 'skill': float(skill) if skill.strip() else 0.5})
+                    out['rivals'] = rivals
+            except ValueError as e:
+                messagebox.showerror('Fishing Editor', f'Not a number: {e}', parent=self.root)
+                return
+            if name == 'foods':
+                bait = rows[int(sel[0])]['bait']
+                out.pop('bait', None)
+                self.data.setdefault('foods', {})[bait] = out
+                self.fill_list(name)
+                return
             if new:
                 rows.append(out)
             else:
