@@ -26,7 +26,8 @@ import soundkit
 
 ERROR, WARN, INFO = 'error', 'warning', 'info'
 META_KEYS = {'name': str, 'version': str, 'author': str, 'description': str, 'url': str,
-             'requires': list, 'load_after': list, 'incompatible': list, 'music_tracks': list}
+             'requires': list, 'load_after': list, 'incompatible': list, 'music_tracks': list,
+             'coop': (bool, list)}  # dccoop.py: true, or the names of its own patches that fit Dark Cloud Co-op as they are
 SKIP_IN_PACK = ('_off', '__pycache__', '.git', '.dcck')
 SOURCE_ROOTS = ('port/src', 'port/include', 'ps2', 'tools', 'port/CMakeLists.txt', 'CMakeLists.txt')
 SOURCE_EXT = ('.c', '.cc', '.cpp', '.h', '.hpp', '.inl', '.txt', '.cmake', '.json', '.glsl', '.vert', '.frag', '.py')
@@ -226,7 +227,8 @@ def check_mod(mgr, mod):
             if k not in META_KEYS:
                 report(WARN, f'mod.json: "{k}" is not a key the tools know ({", ".join(META_KEYS)})')
             elif not isinstance(v, META_KEYS[k]):
-                report(ERROR, f'mod.json: "{k}" should be a {"list of mod names" if META_KEYS[k] is list else "text"}')
+                report(ERROR, f'mod.json: "{k}" should be ' + ('true or a list of patch names' if k == 'coop' else
+                                                                 f'a {"list of mod names" if META_KEYS[k] is list else "text"}'))
         if meta and not meta.get('version'):
             report(WARN, 'mod.json: no "version" - players cannot tell an update from the old one')
     installed = {m.id for m in mgr.mods()}

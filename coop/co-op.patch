@@ -1,0 +1,40 @@
+diff --git a/build/build.ps1 b/build/build.ps1
+index 104a4d2..e5bc7b3 100644
+--- a/build/build.ps1
++++ b/build/build.ps1
+@@ -132,6 +132,12 @@ foreach ($r in $results) {
+     New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
+     [IO.File]::WriteAllBytes($dest, $r.Bytes)
+ }
++# Modded co-op: the Dark Cloud Mod Manager puts the enabled mods that are made for co-op into the stage
++# (ModManager\dccoop.py, which runs this script with DCO_MODS set).
++if ($env:DCO_MODS) {
++    & $env:DCO_PYTHON $env:DCO_MODS stage $stage
++    if ($LASTEXITCODE) { throw 'the Mod Manager could not put the mods into the co-op source (see above)' }
++}
+ 
+ # 4. stage -> src, only what differs
+ $src = Join-Path $Out 'src'
+diff --git a/build/version.txt b/build/version.txt
+index 9e11b32..f806786 100644
+--- a/build/version.txt
++++ b/build/version.txt
+@@ -1 +1 @@
+-0.3.1
++0.3.1.7
+diff --git a/launcher/launcher.cpp b/launcher/launcher.cpp
+index 87b066b..ca757a4 100644
+--- a/launcher/launcher.cpp
++++ b/launcher/launcher.cpp
+@@ -356,6 +356,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+     // this folder is <checkout>\mods\Dark Cloud Co-op, and the mod keeps no copy of its own.
+     // (twin data_mod_folder: the old layout's own data\ in this folder)
+     fs::path data = FromEnv(L"DCO_DATA", Mutated(L"data_mod_folder") ? mod / "data" : mod.parent_path().parent_path() / "port" / "run" / "data");
++    // Graphics variant: port\run\data_gfx (the data plus HD textures, made by "Make HD texture data.bat") when there is one.
++    // (The Mod Manager's Co-op Build & Play names its data_modded in DCO_DATA instead.)
++    if (EnvText(L"DCO_DATA").empty() && fs::exists(data.parent_path() / "data_gfx" / "data.hd2")) {
++        data = data.parent_path() / "data_gfx";
++    }
+     fs::path save = FromEnv(L"DCO_SAVE", mod / "save");
+     std::error_code error;
+     if (!fs::exists(game)) {

@@ -462,7 +462,9 @@ class App:
         self.btn_build.pack(side='right')
         self.btn_undo = ttk.Button(bar, text='Remove all code changes', command=self.undo_code)
         self.btn_undo.pack(side='left')
-        self.action_buttons = [self.btn_play, self.btn_quick, self.btn_build, self.btn_undo]
+        self.btn_coop = ttk.Button(bar, text='Co-op Build & Play', command=self.coop_build_and_play)
+        self.btn_coop.pack(side='left', padx=6)
+        self.action_buttons = [self.btn_play, self.btn_quick, self.btn_build, self.btn_undo, self.btn_coop]
 
     def selected(self):
         s = self.tree.selection()
@@ -788,6 +790,19 @@ class App:
         if not self._order_ok():
             return
         self.run_bg(lambda: self.mgr.launch(self.mgr.deploy_content()))
+
+    def coop_build_and_play(self):
+        """Modded co-op (dccoop.py): Dark Cloud Co-op built with the enabled mods that are made for co-op, then played
+        with this manager's data. Friends need the same build: send them the zip it makes beside the Mod Manager."""
+        import dccoop
+
+        def go():
+            dccoop.build(self.mgr, log=self.mgr.log)
+            dccoop.make_zip(self.mgr, os.path.join(os.path.dirname(dccoop.HERE), 'Modded Co-op.zip'), log=self.mgr.log)
+            data = self.mgr.deploy_content()
+            subprocess.Popen([os.path.join(self.mgr.chronicle, 'mods', dccoop.INSTALL, 'Play Dark Cloud Co-op.exe')],
+                             env=dict(os.environ, DCO_DATA=data))
+        self.run_bg(go)
 
     def undo_code(self):
         if messagebox.askyesno('Remove code changes', 'Put the Chronicle source back to how it was without any code mods?\n'
