@@ -274,16 +274,21 @@ def check(data):
                 all(isinstance(v, (int, float)) for v in place[key])
             if not 0 <= place.get('town', -1) <= 4:
                 errors.append(f'{where}: place town must be 0-4 ({", ".join(TOWNS)})')
-            if not nums('angler', 4):
-                errors.append(f'{where}: place angler must be [x, y, z, facing] (the console\'s "fish spot" writes it)')
-            if not nums('fish_area', 4):
-                errors.append(f'{where}: place fish_area must be [min x, min z, max x, max z]')
-            elif not (place['fish_area'][0] < place['fish_area'][2] and place['fish_area'][1] < place['fish_area'][3]):
-                warnings.append(f'{where}: place fish_area is [min x, min z, max x, max z]; its mins are not below its maxes')
-            if 'water' in place and not nums('water', 2):
-                errors.append(f'{where}: place water must be [near, far], below where the angler stands (e.g. [-13, -45])')
-            if not 5 <= float(place.get('radius', 30)) <= 200:
-                errors.append(f'{where}: place radius must be 5 to 200')
+            if place.get('river'):  # fished from any bank of the town's rivers: no angler or fish area of its own
+                joins = place.get('joins', [])
+                if not (isinstance(joins, list) and all(isinstance(j, int) and str(j) in data['spots'] for j in joins)):
+                    errors.append(f'{where}: place joins must be a list of spot numbers (the pond spots its water runs into)')
+            else:
+                if not nums('angler', 4):
+                    errors.append(f'{where}: place angler must be [x, y, z, facing] (the console\'s "fish spot" writes it)')
+                if not nums('fish_area', 4):
+                    errors.append(f'{where}: place fish_area must be [min x, min z, max x, max z]')
+                elif not (place['fish_area'][0] < place['fish_area'][2] and place['fish_area'][1] < place['fish_area'][3]):
+                    warnings.append(f'{where}: place fish_area is [min x, min z, max x, max z]; its mins are not below its maxes')
+                if 'water' in place and not nums('water', 2):
+                    errors.append(f'{where}: place water must be [near, far], below where the angler stands (e.g. [-13, -45])')
+                if not 5 <= float(place.get('radius', 30)) <= 200:
+                    errors.append(f'{where}: place radius must be 5 to 200')
             if not spot.get('fish'):
                 errors.append(f'{where}: a placed spot needs its own fish')
         elif place is not None:
@@ -823,9 +828,13 @@ def run_gui(mods_root=None):
                     spot.pop('place', None)
                 else:
                     floats = lambda key, n, fallback=None: self.floats(self.pv[key].get(), n, key, fallback)
-                    spot['place'] = {'town': int(town.split()[0]), 'angler': floats('angler', 4),
-                                     'fish_area': floats('fish_area', 4), 'water': floats('water', 2, [-13, -45]),
-                                     'radius': float(self.pv['radius'].get() or 30)}
+                    old = spot.get('place') if isinstance(spot.get('place'), dict) else {}
+                    if old.get('river'):  # a river spot keeps its rivers and joins; only its town is edited here
+                        spot['place'] = {'town': int(town.split()[0]), 'river': True, 'joins': old.get('joins', [])}
+                    else:
+                        spot['place'] = {'town': int(town.split()[0]), 'angler': floats('angler', 4),
+                                         'fish_area': floats('fish_area', 4), 'water': floats('water', 2, [-13, -45]),
+                                         'radius': float(self.pv['radius'].get() or 30)}
             except ValueError as e:
                 messagebox.showerror('Fishing Editor', f'Not a number: {e}', parent=self.root)
                 return
