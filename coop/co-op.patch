@@ -16,17 +16,17 @@ index 104a4d2..e5bc7b3 100644
  # 4. stage -> src, only what differs
  $src = Join-Path $Out 'src'
 diff --git a/build/version.txt b/build/version.txt
-index 9e11b32..c0b95ba 100644
+index 9e11b32..ab80e8b 100644
 --- a/build/version.txt
 +++ b/build/version.txt
 @@ -1 +1 @@
 -0.3.1
-+0.3.1.10
++0.3.1.11
 diff --git a/launcher/launcher.cpp b/launcher/launcher.cpp
-index 87b066b..e4b5406 100644
+index 87b066b..d1eb8f4 100644
 --- a/launcher/launcher.cpp
 +++ b/launcher/launcher.cpp
-@@ -345,6 +345,30 @@ HANDLE OpenLog(const fs::path &save, SECURITY_ATTRIBUTES *inherit) {
+@@ -345,6 +345,66 @@ HANDLE OpenLog(const fs::path &save, SECURITY_ATTRIBUTES *inherit) {
      return CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, inherit, OPEN_EXISTING, 0, nullptr);
  }
  
@@ -54,10 +54,46 @@ index 87b066b..e4b5406 100644
 +    return true;
 +}
 +
++// Modded co-op: crash reports, the player's choice (save\crash-reports.txt, "yes" or "no", asked once). DCO_CRASH_REPORTS=yes|no
++// answers for them (tests).
++bool CrashReportsWanted(const fs::path &save) {
++    std::wstring forced = EnvText(L"DCO_CRASH_REPORTS");
++    if (!forced.empty()) {
++        return forced == L"yes";
++    }
++    fs::path    choice = save / "crash-reports.txt";
++    std::string said = ReadText(choice);
++    if (said.rfind("yes", 0) == 0 || said.rfind("no", 0) == 0) {
++        return said.rfind("yes", 0) == 0;
++    }
++    const bool yes = MessageBoxW(nullptr,
++                                 L"Help fix crashes?\n\nIf Dark Cloud Co-op crashes, it makes a crash report: this game's log, the other player's "
++                                 L"log, the version and where it crashed (IP addresses and your Windows user name taken out; no saves, nothing "
++                                 L"else of yours). It is only saved on this PC: you send it to the mod's author yourself if you want to.\n\n"
++                                 L"You can change this later in save\\crash-reports.txt (yes or no).",
++                                 L"Dark Cloud Co-op", MB_YESNO | MB_ICONQUESTION) == IDYES;
++    std::ofstream(choice, std::ios::binary) << (yes ? "yes\n" : "no\n");
++    return yes;
++}
++
++// After the game ended with exit code `code` (not 0: it crashed): launcher\crash-report.ps1 makes the report and says where.
++void CrashReport(const fs::path &mod, const fs::path &save, DWORD code) {
++    std::wstring line = L"powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + (mod / "launcher" / "crash-report.ps1").wstring() +
++                        L"\" -Save \"" + save.wstring() + L"\" -Mod \"" + mod.wstring() + L"\" -Code " + std::to_wstring(code);
++    STARTUPINFOW start{};
++    start.cb = sizeof start;
++    PROCESS_INFORMATION process{};
++    if (CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, mod.wstring().c_str(), &start, &process)) {
++        CloseHandle(process.hThread);
++        WaitForSingleObject(process.hProcess, INFINITE);
++        CloseHandle(process.hProcess);
++    }
++}
++
  } // namespace
  
  int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
-@@ -356,6 +380,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+@@ -356,6 +416,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
      // this folder is <checkout>\mods\Dark Cloud Co-op, and the mod keeps no copy of its own.
      // (twin data_mod_folder: the old layout's own data\ in this folder)
      fs::path data = FromEnv(L"DCO_DATA", Mutated(L"data_mod_folder") ? mod / "data" : mod.parent_path().parent_path() / "port" / "run" / "data");
@@ -69,7 +105,7 @@ index 87b066b..e4b5406 100644
      fs::path save = FromEnv(L"DCO_SAVE", mod / "save");
      std::error_code error;
      if (!fs::exists(game)) {
-@@ -387,6 +416,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+@@ -387,8 +452,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
               L"data-old, say) and run Play Dark Cloud Co-op.exe again: it offers to extract your NTSC (US 1.02) disc.");
          return 1;
      }
@@ -86,4 +122,26 @@ index 87b066b..e4b5406 100644
 +    }
      fs::create_directories(save, error);
      CoopOn(save);
++    const bool reports = CrashReportsWanted(save);
++    // The game's own crash logger (coop_crashlog.cpp): an access violation writes where it was into the log (this PC's log only).
++    SetEnvironmentVariableW(L"DC_WORLDS_TEST_CRASHLOG", L"1");
  
+     // Steam joins (optional): Valve's steam_api64.dll beside the game, which the player downloads (README.md).
+     fs::path steam = mod / "game" / "steam_api64.dll";
+@@ -432,8 +511,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+         return 1;
+     }
+     CloseHandle(process.hThread);
+-    CloseHandle(process.hProcess);
+     CloseHandle(nul);
+     CloseHandle(log);
++    // Stays until the game ends (no window), to make a crash report when it crashed.
++    WaitForSingleObject(process.hProcess, INFINITE);
++    DWORD code = 0;
++    GetExitCodeProcess(process.hProcess, &code);
++    CloseHandle(process.hProcess);
++    if (code != 0 && reports) {
++        CrashReport(mod, save, code);
++    }
+     return 0;
+ }

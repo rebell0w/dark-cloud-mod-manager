@@ -34,7 +34,7 @@ COOP_URL, COOP_TAG = 'https://github.com/Jepjr/Dark-Cloud-Co-op.git', 'v0.3.1'
 CHRONICLE_URL, CHRONICLE_PIN = 'https://github.com/TheMoonPeople/Chronicle.git', '9418a5506e2a08e7739aa68d70841df6bc516201'
 INSTALL = 'Dark Cloud Co-op Graphics'   # the folder players already have (their saves are in it)
 SHIPPED = ['FEATURES.md', 'README.md', 'Play Dark Cloud Co-op.exe', 'Set up Steam.bat', 'Make HD texture data.bat',
-           'VERSION.txt', 'game', 'launcher/make-gfx-data.ps1', 'launcher/steam-setup.ps1', 'data']
+           'VERSION.txt', 'game', 'launcher/make-gfx-data.ps1', 'launcher/crash-report.ps1', 'launcher/steam-setup.ps1', 'data']
 CODE_DATA = 200 << 20                  # a code mod's data under this rides along too (Companions' models)
 SMALL_DATA = 20 << 20                   # mods' data under this rides in the folder for friends without the Mod Manager
 
