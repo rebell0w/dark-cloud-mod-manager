@@ -25,4 +25,7 @@ foreach ($m in $mods) {
     foreach ($f in [IO.Directory]::EnumerateFiles($m, '*', 'AllDirectories')) { Link $f ($out + $f.Substring($m.Length)); $k++ }
     Write-Host "  $(Split-Path (Split-Path $m) -Leaf): $k files"
 }
+# The build it was made for: the launcher makes it again when that is not its own (an update).
+$stamp = Join-Path $PSScriptRoot '..\VERSION.txt'
+if (Test-Path -LiteralPath $stamp) { Copy-Item -LiteralPath $stamp (Join-Path $out 'coop-build.txt') }
 Write-Host "Done. Play Dark Cloud Co-op.exe now uses $out"
