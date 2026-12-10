@@ -7,6 +7,8 @@ in only when it says how:
                      coop/source/ instead of source/ when there is one
   "coop": true       in mod.json: its own patches and source are lockstep-safe and fit the co-op source as they are
   "coop": [names]    with coop/: these of its own patches/ go in as they are, before coop/*.patch
+  coop/snapshot-allow.txt  lines for the co-op's state list (snapregions.py): "!ps2:NAME" takes a static of the game's
+                     files out of what the players' games compare (scratch lists, caches, log switches)
 Every other code mod is left out (and listed). A mod that reads its own pad, keyboard, clock or files, or changes the
 game on one copy only, would part the copies. Content mods (data/) need nothing: the co-op launcher plays the Mod
 Manager's data_modded. patches/with/OTHER (coop/with/OTHER for a coop/ mod) go on when both mods are in.
@@ -33,6 +35,7 @@ CHRONICLE_URL, CHRONICLE_PIN = 'https://github.com/TheMoonPeople/Chronicle.git',
 INSTALL = 'Dark Cloud Co-op Graphics'   # the folder players already have (their saves are in it)
 SHIPPED = ['FEATURES.md', 'README.md', 'Play Dark Cloud Co-op.exe', 'Set up Steam.bat', 'Make HD texture data.bat',
            'VERSION.txt', 'game', 'launcher/make-gfx-data.ps1', 'launcher/steam-setup.ps1', 'data']
+CODE_DATA = 200 << 20                  # a code mod's data under this rides along too (Companions' models)
 SMALL_DATA = 20 << 20                   # mods' data under this rides in the folder for friends without the Mod Manager
 
 
@@ -132,6 +135,21 @@ def fingerprint(inn):
     return '\n'.join(lines) + '\n'
 
 
+def allow_state(coop, inn):
+    """build/snapshot-allow.txt: the co-op's own (as committed) plus each mod's coop/snapshot-allow.txt. A mod's game-file
+    statics are compared between the players by default; its list takes out what is not shared state (scratch lists,
+    log switches) or cannot be copied (heap memory), as snapregions.py asks."""
+    base = subprocess.run(['git', '-C', coop, 'show', 'HEAD:build/snapshot-allow.txt'], check=True, capture_output=True,
+                          text=True, encoding='utf-8').stdout
+    for m, how in inn:
+        extra = os.path.join(m.folder, 'coop', 'snapshot-allow.txt')
+        if how == 'coop/' and os.path.isfile(extra):
+            with open(extra, encoding='utf-8') as f:
+                base += f'\n# --- {m.name} (its coop/snapshot-allow.txt, added by the Mod Manager)\n' + f.read()
+    with open(os.path.join(coop, 'build', 'snapshot-allow.txt'), 'w', encoding='utf-8', newline='\n') as f:
+        f.write(base)
+
+
 def workspace(mgr):
     return mgr.settings.get('coop_workspace') or os.path.join(os.path.dirname(os.path.dirname(mgr.chronicle)), 'CoopBuild')
 
@@ -170,6 +188,7 @@ def build(mgr, log=print):
     # with different mods (or versions of them) refuse to link instead of parting mid-game.
     with open(os.path.join(coop, 'build', 'mods.txt'), 'w', encoding='utf-8', newline='\n') as f:
         f.write(fingerprint(inn))
+    allow_state(coop, inn)
     args = ['pwsh', '-NoProfile', '-File', os.path.join(coop, 'build', 'build.ps1'),
             '-Root', os.path.join(mgr.chronicle, '.kazarov', 'windows')]
     if os.path.isfile(os.path.join(coop, 'game', 'dcdata.exe')):
@@ -194,12 +213,16 @@ def install(mgr, coop, inn, out, version, content, log=print):
     data = os.path.join(coop, 'data')
     if os.path.isdir(data):
         shutil.rmtree(data)
-    for m, _ in inn:                         # small mod data rides along for friends without the Mod Manager
-        files = [(r, s) for r, s in m.content() if not s.lower().endswith('.dcs')]  # scripts need the manager's compiler
-        if files and sum(os.path.getsize(s) for _, s in files) < SMALL_DATA:
+    # Mod data rides along for friends without the Mod Manager: a code mod's up to CODE_DATA (its code may load it:
+    # Companions' models), any other's when small (HD Textures and the like come from "Make HD texture data.bat").
+    for m, _ in inn:
+        files = m.content()
+        if files and sum(os.path.getsize(s) for _, s in files) < (CODE_DATA if m.has_code else SMALL_DATA):
             for rel, s in files:
-                os.makedirs(os.path.dirname(os.path.join(data, rel)), exist_ok=True)
-                shutil.copyfile(s, os.path.join(data, rel))
+                src = mgr._source(s)         # (a script source .stb.dcs compiled, as the manager does)
+                if src is not None:
+                    os.makedirs(os.path.dirname(os.path.join(data, rel)), exist_ok=True)
+                    shutil.copyfile(src, os.path.join(data, rel))
     exe = os.path.join(coop, 'game', 'darkcloud.exe')
     with open(os.path.join(coop, 'VERSION.txt'), 'w', encoding='utf-8') as f:
         f.write(f'Dark Cloud Co-op {COOP_TAG}, modded: {version}\n'
@@ -208,6 +231,8 @@ def install(mgr, coop, inn, out, version, content, log=print):
                 'Mods in it:\n' + ''.join(f'  {m.name} {m.version}\n' for m, _ in inn) +
                 ('Left out (not co-op safe yet):\n' + ''.join(f'  {m.name}\n' for m, _ in out) if out else '') +
                 "Run 'Make HD texture data.bat' once after updating if you don't use the Mod Manager.\n")
+    if os.path.isdir(os.path.join(dst, 'data')):
+        shutil.rmtree(os.path.join(dst, 'data'))  # (this build's copy, made anew below: a mod taken out leaves nothing)
     for rel in SHIPPED:
         s, d = os.path.join(coop, *rel.split('/')), os.path.join(dst, *rel.split('/'))
         if os.path.isdir(s):
@@ -216,6 +241,9 @@ def install(mgr, coop, inn, out, version, content, log=print):
             os.makedirs(os.path.dirname(d), exist_ok=True)
             shutil.copyfile(s, d)
     log(f'Installed the co-op game ({version}, content {content}) in {dst}')
+    if os.path.isdir(os.path.join(mgr.run_dir, 'data_gfx')):  # the shortcut's data: again, with the new mod data
+        subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                        os.path.join(dst, 'launcher', 'make-gfx-data.ps1')], check=True)
 
 
 def _sha256(path):

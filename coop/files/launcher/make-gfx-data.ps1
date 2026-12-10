@@ -5,8 +5,8 @@ $ErrorActionPreference = 'Stop'
 $chronicle = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
 $data = Join-Path $chronicle 'port\run\data'
 $out = Join-Path $chronicle 'port\run\data_gfx'
-# This build's own data first (the Seasons mod's lettering), then the texture mods.
-$mods = @(Join-Path $PSScriptRoot '..\data') + @('HD Textures', 'Remastered Textures' | ForEach-Object { Join-Path $chronicle "..\mods\$_\data" }) | Where-Object { Test-Path -LiteralPath $_ }
+# The texture mods, then this build's own data over them (its mods' files: Seasons' lettering, Companions' models).
+$mods = @('HD Textures', 'Remastered Textures' | ForEach-Object { Join-Path $chronicle "..\mods\$_\data" }) + @(Join-Path $PSScriptRoot '..\data') | Where-Object { Test-Path -LiteralPath $_ }
 if (-not (Test-Path -LiteralPath (Join-Path $data 'data.hd2'))) { throw "no game data in ${data}: run Play Dark Cloud Co-op.exe once first" }
 if (-not $mods) { throw "no HD Textures or Remastered Textures mod in $(Join-Path $chronicle '..\mods')" }
 Add-Type -Namespace W -Name K -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool CreateHardLink(string to, string from, IntPtr sa);'
