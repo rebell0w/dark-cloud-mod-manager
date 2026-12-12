@@ -21,7 +21,7 @@ index 9e11b32..ab80e8b 100644
 +++ b/build/version.txt
 @@ -1 +1 @@
 -0.3.1
-+0.3.1.15
++0.3.1.16
 diff --git a/launcher/launcher.cpp b/launcher/launcher.cpp
 index 87b066b..d1eb8f4 100644
 --- a/launcher/launcher.cpp
