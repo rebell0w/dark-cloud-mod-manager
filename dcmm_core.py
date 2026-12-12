@@ -55,6 +55,26 @@ def read_text(path):
         return f.read()
 
 
+def write_text(path, text):
+    with open(path, 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
+        f.write(text)
+
+
+# Another program (an editor, the indexer, the compiler of a build that just ended) may hold a source file open or
+# mapped for a moment: a write then fails (OSError EINVAL / EACCES) and succeeds a little later.
+RETRY_WAITS = (0.2, 0.5, 1, 2, 4, 8)
+
+
+def retry_io(fn, *args):
+    """fn(*args), tried again after a short wait each time it fails with OSError; the last failure is raised."""
+    for wait in RETRY_WAITS:
+        try:
+            return fn(*args)
+        except OSError:
+            time.sleep(wait)
+    return fn(*args)
+
+
 def norm(rel):
     return rel.replace('\\', '/').strip('/')
 
@@ -783,17 +803,28 @@ class Manager:
             self.log(f'  {rel}: your hand edit is kept - moved onto the original, the mods go on top again')
         for rel, how in plan.items():
             p = self._src(rel)
-            if how is None:
-                if os.path.isfile(p):
-                    os.remove(p)
-                continue
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            if how[0] == 'copy':
-                shutil.copyfile(how[1], p)  # a new mtime: the build must recompile what was put back
-            else:
-                with open(p, 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
-                    f.write(how[1])
-        t.clear()
+            try:
+                if how is None:
+                    if os.path.isfile(p):
+                        retry_io(os.remove, p)
+                else:
+                    os.makedirs(os.path.dirname(p), exist_ok=True)
+                    if how[0] == 'copy':
+                        retry_io(shutil.copyfile, how[1], p)  # a new mtime: the build must recompile what was put back
+                    else:
+                        retry_io(write_text, p, how[1])
+            except OSError:
+                # Half done: the files put back leave the record, the rest stay in it with their backups, so the next
+                # build finishes this restore. This file may be half written: not a hand edit, just put back next time
+                # (unless it holds a hand edit: that stays one, to be merged again).
+                if how is None or how[0] == 'copy':
+                    t[rel]['after'] = None
+                self.state['code_sig'] = None
+                self.save()
+                self.log(f'  could not write {rel} (another program has it open?) - the restore is half done; '
+                         'the next build finishes it')
+                raise
+            del t[rel]
         for d in (self.pristine, self.applied):
             if os.path.isdir(d):
                 shutil.rmtree(d)
@@ -823,7 +854,7 @@ class Manager:
                     self._remember(rel)
                     dst = self._src(rel)
                     os.makedirs(os.path.dirname(dst), exist_ok=True)
-                    shutil.copyfile(os.path.join(m.source_dir, rel), dst)  # a new mtime, so it rebuilds
+                    retry_io(shutil.copyfile, os.path.join(m.source_dir, rel), dst)  # a new mtime, so it rebuilds
                 for pf in m.patch_files():
                     self._apply_patch_file(m, pf)
                 if m.has_code:
@@ -868,8 +899,7 @@ class Manager:
                     text = f.read()
             out = apply_hunks(text, hunks, label)
             os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p, 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
-                f.write(out)
+            retry_io(write_text, p, out)
 
     def _snapshot(self):
         """The source with no code mod, kept so the Mod Manager can tell your own edits apart (modkit)."""
@@ -1061,8 +1091,15 @@ class Manager:
             time.sleep(1)
             if self.live_stamp() == stamp:
                 continue
-            time.sleep(0.5)                  # let the program saving it finish
             stamp = self.live_stamp()
+            while p.poll() is None:          # wait until the files stop changing: a tool writing many files = one reload
+                time.sleep(3)
+                now = self.live_stamp()
+                if now == stamp:
+                    break
+                stamp = now
+            if p.poll() is not None:
+                break
             try:
                 before, n = self.sync_content(before)
                 with open(request, 'w') as f:

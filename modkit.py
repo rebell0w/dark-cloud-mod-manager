@@ -1072,6 +1072,46 @@ def _self_check():
         assert mgr.hand_edited() == []
         assert mgr.apply_code(force=True) is True and open(y, newline='').read() == ''.join(hand + ['int tail;\n'])
 
+        # a source file another program holds (EINVAL on write) is tried again; if it stays held, the restore is half
+        # done and the next build finishes it, instead of taking the files already put back for hand edits
+        files = [os.path.join(chron, 'port', 'src', n) for n in ('x.cpp', 'y.cpp', 'z.cpp')]
+        mgr.restore_source()
+        orig = [core.read_text(p) for p in files]
+        mgr.apply_code(force=True)
+        modded_now = [core.read_text(p) for p in files]
+        real_copy, waits, held = core.shutil.copyfile, core.RETRY_WAITS, []
+
+        def held_copy(src_, dst, times):
+            if os.path.normcase(dst) == os.path.normcase(y) and len(held) < times:
+                held.append(dst)
+                raise OSError(22, 'Invalid argument', dst)
+            return real_copy(src_, dst)
+        core.RETRY_WAITS = (0, 0)
+        try:
+            core.shutil.copyfile = lambda s, d: held_copy(s, d, 1)
+            mgr.restore_source()
+            assert held and [core.read_text(p) for p in files] == orig and mgr.state['touched'] == {}
+            mgr.apply_code(force=True)
+            held.clear()
+            core.shutil.copyfile = lambda s, d: held_copy(s, d, 99)
+            try:
+                mgr.restore_source()
+                raise AssertionError('a held file was written')
+            except OSError:
+                pass
+        finally:
+            core.shutil.copyfile, core.RETRY_WAITS = real_copy, waits
+        later = core.Manager(home, log=lambda s: None)
+        later.settings.update(chronicle=chron, mods=mods)
+        t = later.state['touched']  # x.cpp went back before y.cpp failed; z.cpp (a file C adds) is still to remove
+        assert later.state['code_sig'] is None and sorted(t) == ['port/src/y.cpp', 'port/src/z.cpp'], t
+        assert t['port/src/y.cpp']['after'] is None
+        assert later.hand_edited() == [], later.hand_edited()
+        assert later.apply_code() is True and [core.read_text(p) for p in files] == modded_now
+        later.restore_source()
+        assert [core.read_text(p) for p in files] == orig
+        mgr.reload_state()
+
         # the log
         mgr.state['enabled'] = ['A']
         found = explain_log(mgr, 'ok\ntexture: baked asset resolution failed for textures/a.png: dimensions differ\n')
