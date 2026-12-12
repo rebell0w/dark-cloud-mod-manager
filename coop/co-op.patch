@@ -21,7 +21,7 @@ index 9e11b32..ab80e8b 100644
 +++ b/build/version.txt
 @@ -1 +1 @@
 -0.3.1
-+0.3.1.14
++0.3.1.15
 diff --git a/launcher/launcher.cpp b/launcher/launcher.cpp
 index 87b066b..d1eb8f4 100644
 --- a/launcher/launcher.cpp
@@ -145,3 +145,41 @@ index 87b066b..d1eb8f4 100644
 +    }
      return 0;
  }
+diff --git a/build/snapregions.py b/build/snapregions.py
+index 28e5aaa..4561e3b 100644
+--- a/build/snapregions.py
++++ b/build/snapregions.py
+@@ -273,6 +273,16 @@ def main():
+         if wanted:
+             port.append((rva, size, label))
+ 
++    # Modded co-op 0.3.1.12: a guard variable carried without its static. The taker gets the sender's "made" over a static
++    # it never made (a joiner fresh from the title: EdMoveChara's town_polys, zeros, so its data() is null and the first
++    # town step writes through it). Leave such a guard out too, so each copy makes its own static at its own first use.
++    kept = {re.sub(r'_\(\.\d+\)$', '', label) for _, _, label in ps2 + port}
++    orphan = lambda label: label.startswith('guard_variable_for_') and label[len('guard_variable_for_'):] not in kept
++    for label in sorted(label for _, _, label in ps2 + port if orphan(label)):
++        print(f'  guard left out (its static is not carried): {label}')
++    ps2 = [e for e in ps2 if not orphan(e[2])]
++    port = [e for e in port if not orphan(e[2])]
++
+     with open(out_path, 'w', newline='\n') as f:
+         f.write(f'# snapregions.py from {os.path.basename(args.map)}: kind offset size name\n')
+         for kind, entries in (('ps2', ps2), ('port', port)):
+diff --git a/src/coop/coop_prompt.cpp b/src/coop/coop_prompt.cpp
+index bf8747b..4d36459 100644
+--- a/src/coop/coop_prompt.cpp
++++ b/src/coop/coop_prompt.cpp
+@@ -846,7 +846,11 @@ void ApartClose() {
+ void ApartApply(int own, int other, int with) {
+     // (the model changes at once only on a floor in play; anywhere else, a floor being left among them, the member is set now, so
+     // the state a merge sends right after already has it)
+-    const bool on_floor = mode == kDungeonMode && CoopPlainPlay();
++    // Modded co-op 0.3.1.15: anywhere in the dungeon, its floor menu too. A trade there wrote cur_chara at once, the loaded body
++    // stayed the old member's, and a floor fenced to the new member then stepped the old body with none of its motions (MotionProc
++    // read 0: the host's crash after an apart trade at Wise Owl Forest's floor menu, then floor 4, Xiao's). Due, the change goes
++    // through PromptChangePlayer at the next tick of play, which loads the body.
++    const bool on_floor = mode == kDungeonMode;
+ 
+     // (coop-memberstage4: her member before the trade, read before its writes: whether her copy's game player is her body on the floor)
+     const int member_before = TownPlayerMember();
