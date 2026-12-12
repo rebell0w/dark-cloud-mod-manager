@@ -798,7 +798,13 @@ class App:
 
         def go():
             dccoop.build(self.mgr, log=self.mgr.log)
-            dccoop.make_zip(self.mgr, os.path.join(os.path.dirname(dccoop.HERE), 'Modded Co-op.zip'), log=self.mgr.log)
+            out = os.path.join(os.path.dirname(dccoop.HERE), 'Modded Co-op.zip')
+            dccoop.make_zip(self.mgr, out + '.checking', log=self.mgr.log)
+            # Two linked copies (yours + a friend's fresh install from this zip) must play in step before it is written.
+            if not dccoop.check(self.mgr, out + '.checking', log=self.mgr.log):
+                os.remove(out + '.checking')
+                raise core.PatchError('the co-op check failed: no friend zip written - see the log above')
+            os.replace(out + '.checking', out)
             data = self.mgr.deploy_content()
             subprocess.Popen([os.path.join(self.mgr.chronicle, 'mods', dccoop.INSTALL, 'Play Dark Cloud Co-op.exe')],
                              env=dict(os.environ, DCO_DATA=data))

@@ -16,14 +16,19 @@ Manager's data_modded. patches/with/OTHER (coop/with/OTHER for a coop/ mod) go o
   py dccoop.py                 build the co-op game with the mods and install it in <Chronicle>/mods/INSTALL
   py dccoop.py list            which mods go in, which stay out
   py dccoop.py zip OUT.zip     zip the installed co-op game for friends (no saves)
+  py dccoop.py check [ZIP]     play two linked copies (yours + a friend's fresh install from ZIP, else a zip of the
+                               installed game) through your save, Norune in a winter storm and a dungeon floor;
+                               exit code 1 when any of them crashes, fails to link or goes out of sync
   py dccoop.py stage DIR       (run by the co-op build script) put the mods into its source tree DIR
 The co-op source and Chronicle's git checkout live in CoopBuild beside the DarkCloudPC folder (made on first use).
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -265,6 +270,176 @@ def make_zip(mgr, out_zip, log=print):
     log(f'Wrote {out_zip}')
 
 
+# ------------------------------------------------------------------ check: two linked copies, as two players have them
+CHECK_TICKS = 1500                       # link ticks each pair must play in step
+_BAD = re.compile(r'access violation|assertion|file open error|unhandled exception', re.I)
+_TITLE_HOST = ['720 start', '726', '1300 start', '1306', '1360 down', '1366', '1420 cross', '1426', '1500 cross',
+               '1506', '1560 down', '1566', '1620 cross', '1626', '1800 cross', '1806', '1900 cross', '1906',
+               '2000 cross', '2006']      # Multi-player > Host > Continue, then the save list's last save
+_P1_MOVES = ['400 128 0 128 128', '400 128 0 255 128', '460 circle 128 0 128 128', '462 128 0 128 128',
+             '520 128 0 0 60', '560 circle', '562', '640 200 0 128 255', '700 circle 255 128 128 128',
+             '702 255 128 128 128', '760 128 0 128 0', '800', '880 circle 128 0 255 128', '882 128 0 255 128', '1000']
+_P2_MOVES = ['2600 pad2 128 0 255 128', '2700 pad2 circle 128 0 128 128', '2702 pad2 128 0 128 128',
+             '2900 pad2 128 0 0 60', '3000 pad2 circle', '3002 pad2', '3100 pad2 200 0 128 255',
+             '3200 pad2 circle 0 128 128 128', '3202 pad2 0 128 128 128', '3400 pad2']
+
+
+def _junction(link, target):
+    link, target = os.path.normpath(link), os.path.normpath(target)  # mklink takes "/" for a switch
+    os.makedirs(os.path.dirname(link), exist_ok=True)
+    subprocess.run(['cmd', '/c', 'mklink', '/J', link, target], check=True, stdout=subprocess.DEVNULL)
+
+
+def _clear(folder):
+    """Delete a check folder; its junctions are unlinked first so nothing they point at is touched."""
+    for dirpath, dirs, _ in os.walk(folder):
+        for d in list(dirs):
+            p = os.path.join(dirpath, d)
+            if os.path.isjunction(p):
+                os.rmdir(p)
+                dirs.remove(d)
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def _friend_install(mgr, zip_path, root, log):
+    """A friend's PC from the zip alone: unzipped into root/Chronicle/mods, the game's data and the texture mods
+    linked in where theirs are, data_gfx made by the zip's own make-gfx-data.ps1 (as its launcher does)."""
+    chron = os.path.join(root, 'Chronicle')
+    with zipfile.ZipFile(zip_path) as z:
+        z.extractall(chron)
+    _junction(os.path.join(chron, 'port', 'run', 'data'), os.path.join(mgr.run_dir, 'data'))
+    for tex in ('HD Textures', 'Remastered Textures'):
+        src = os.path.join(os.path.dirname(mgr.chronicle), 'mods', tex)
+        if os.path.isdir(src):
+            _junction(os.path.join(root, 'mods', tex), src)
+    log('  friend: making the HD data from the zip ...')
+    subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                    os.path.join(chron, 'mods', INSTALL, 'launcher', 'make-gfx-data.ps1')],
+                   check=True, stdout=subprocess.DEVNULL)
+    return os.path.join(chron, 'mods', INSTALL, 'game'), os.path.join(chron, 'port', 'run', 'data_gfx')
+
+
+def _copy(folder, exe, data, args, env, inputs=None, seed=None):
+    os.makedirs(folder, exist_ok=True)
+    save = os.path.join(folder, 'save')
+    if seed is None:
+        os.makedirs(save, exist_ok=True)
+        with open(os.path.join(save, 'config.json'), 'w', encoding='utf-8') as f:
+            json.dump({'game': {'coop': True, 'language': 'en'}, 'video': {'fullscreen': False}}, f)
+    cmd = [os.path.join(exe, 'darkcloud.exe'), '--data', data, '--save', save, '--headless', '--fast-load',
+           '--screenshot', os.path.join(folder, 'shot.png'), *args] + (['--seed-save', seed] if seed else [])
+    e = dict(os.environ, DC_AUDIO='off', DC_NETPLAY_CATCHUP='1', DC_NETPLAY_SNAPSHOT='1', DC_NETPLAY_PORT='47300',
+             DC_WORLDS_TEST_CRASHLOG='1', **env)
+    if inputs:
+        with open(os.path.join(folder, 'input.txt'), 'w', encoding='utf-8') as f:
+            f.write('\n'.join(inputs) + '\n')
+        e['DC_INPUT'] = os.path.join(folder, 'input.txt')
+    log = open(os.path.join(folder, 'log.txt'), 'w', encoding='utf-8', errors='replace')
+    return subprocess.Popen(cmd, cwd=exe, env=e, stdout=log, stderr=subprocess.STDOUT), os.path.join(folder, 'log.txt')
+
+
+def _wait(p, seconds=600):
+    try:
+        return p.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+        return 'timed out'
+
+
+def _read(path):
+    with open(path, encoding='utf-8', errors='replace') as f:
+        return f.read()
+
+
+def _judge(host_log, join_log, join_exit, host_exit=0):
+    """'' when the pair played in step, else why not."""
+    why = []
+    for who, path, code in (('your copy', host_log, host_exit), ("friend's copy", join_log, join_exit)):
+        text = _read(path)
+        if code != 0:
+            why.append(f'{who} ended with {code}')
+        if 'linked (the first link)' not in text:
+            why.append(f'{who} never linked')
+        if 'OUT OF SYNC' in text:
+            why.append(f'{who} went out of sync {text.count("OUT OF SYNC")} times')
+        bad = _BAD.search(text)
+        if bad:
+            why.append(f'{who}: "{text[text.rfind(chr(10), 0, bad.start()) + 1:text.find(chr(10), bad.end())].strip()[:160]}"')
+        desync = os.path.join(os.path.dirname(path), 'save', 'desync')
+        if os.path.isdir(desync) and os.listdir(desync):
+            why.append(f'{who} wrote desync dumps')
+    ticks = max((int(t) for t in re.findall(r'link tick (\d+)', _read(join_log))), default=0)
+    if ticks < CHECK_TICKS:
+        why.append(f'played {ticks} link ticks together (needs {CHECK_TICKS})')
+    return '; '.join(why)
+
+
+def check(mgr, zip_path=None, log=print):
+    """Two linked copies, yours (the installed game) and a friend's fresh install from the zip, through: your latest
+    save with the friend joining from the title (the way friends join), Norune in a winter storm, a dungeon floor.
+    True when all pass. Logs stay in CoopBuild/check."""
+    root = os.path.join(workspace(mgr), 'check')
+    _clear(root)
+    os.makedirs(root)
+    mine = os.path.join(mgr.chronicle, 'mods', INSTALL)
+    if zip_path is None:
+        zip_path = os.path.join(root, 'friend.zip')
+        make_zip(mgr, zip_path, log=lambda *_: None)
+    log(f'Co-op check: {open(os.path.join(mine, "VERSION.txt"), encoding="utf-8").readline().strip()}')
+    friend_exe, friend_data = _friend_install(mgr, zip_path, os.path.join(root, 'friend'), log)
+    my_exe, my_data = os.path.join(mine, 'game'), os.path.join(mgr.run_dir, 'data_gfx')
+    if not os.path.isfile(os.path.join(my_data, 'data.hd2')):
+        my_data = os.path.join(mgr.run_dir, 'data')
+    results = []
+
+    # 1. Your save: you host it from the title (Continue), the friend joins by address from their title screen.
+    t = os.path.join(root, 'your save')
+    saves = os.path.join(mine, 'save', 'saves')
+    if os.path.isdir(saves) and any(n.isdigit() for n in os.listdir(saves)):
+        seed = os.path.join(t, 'seed')
+        shutil.copytree(saves, os.path.join(seed, 'saves'))
+        with open(os.path.join(seed, 'config.json'), 'w', encoding='utf-8') as f:
+            json.dump({'game': {'coop': True, 'language': 'en'}, 'video': {'fullscreen': False}}, f)
+        lobby = {'DC_NETPLAY': '3', 'DC_LOBBY_TEST_AUTOSTART': '1'}
+        host, hlog = _copy(os.path.join(t, 'you'), my_exe, my_data, ['--frames', '400000'], lobby, _TITLE_HOST, seed)
+        for _ in range(240):                    # till your copy stands in the save's town or dungeon
+            if 'player 1 in ' in _read(hlog) or host.poll() is not None:
+                break
+            time.sleep(1)
+        join, jlog = _copy(os.path.join(t, 'friend'), friend_exe, friend_data, ['--jump', 'title', '--frames', '6000'],
+                           dict(lobby, DC_NETPLAY_TEST_JOIN='127.0.0.1:47301'), _P2_MOVES)
+        jcode = _wait(join)
+        hcode = host.poll()
+        if hcode is None:                       # still hosting, as it should be: stop it
+            host.kill()
+            host.wait()
+            hcode = 0
+        results.append(('Your latest save, friend joins from the title', _judge(hlog, jlog, jcode, hcode)))
+    else:
+        results.append(('Your latest save, friend joins from the title', 'no co-op saves in ' + saves))
+
+    # 2-3. Both start in the same place and play: walking, jumping, the weather and season at their busiest.
+    for name, jump, env in (('Norune, winter storm, both walk and jump', 'e01', {'KZ_SEASON': 'winter', 'KZ_WEATHER': 'storm'}),
+                            ('Dungeon floor (Dark Cloud Forest 1)', 'dungeon:0:1', {})):
+        t = os.path.join(root, name.split(',')[0].split(' (')[0])
+        host, hlog = _copy(os.path.join(t, 'you'), my_exe, my_data, ['--jump', jump, '--frames', '3200'],
+                           dict(env, DC_NETPLAY='1'), _P1_MOVES)
+        time.sleep(3)
+        join, jlog = _copy(os.path.join(t, 'friend'), friend_exe, friend_data, ['--jump', jump, '--frames', '3300'],
+                           dict(env, DC_NETPLAY='2', DC_NETPLAY_PEER='127.0.0.1'),
+                           _P2_MOVES)
+        jcode = _wait(join)
+        results.append((name, _judge(hlog, jlog, jcode, _wait(host))))
+
+    for name, why in results:
+        log(f'  {"PASS" if not why else "FAIL"}  {name}' + (f': {why}' if why else ''))
+    ok = all(not why for _, why in results)
+    log('Co-op check passed: safe to play and to send the zip.' if ok else
+        f'Co-op check FAILED: do not send this build. Logs: {root}')
+    return ok
+
+
 def main(argv):
     mgr = core.Manager(HERE, log=print)
     cmd = argv[0] if argv else 'build'
@@ -278,6 +453,8 @@ def main(argv):
     if cmd == 'stage' and len(argv) == 2:
         stage(mgr, argv[1])
         return 0
+    if cmd == 'check' and len(argv) <= 2:
+        return 0 if check(mgr, argv[1] if len(argv) == 2 else None) else 1
     if cmd == 'zip' and len(argv) == 2:
         make_zip(mgr, argv[1])
         return 0
