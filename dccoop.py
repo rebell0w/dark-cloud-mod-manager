@@ -100,6 +100,11 @@ def stage(mgr, root, log=print):
     """Put the mods into the co-op source tree at root (the build script's stage)."""
     inn, out = plan(mgr)
     ids = {m.id for m, _ in inn}
+    # The Mod Manager's base engine (base/chronicle-base.patch) in its co-op version, before the mods as in single
+    # player: mods' own models (.mod.gltf), skinned meshes, animations and added scene objects.
+    for pf in _patches(os.path.join(HERE, 'coop', 'base')):
+        _apply(root, pf, f'Mod Manager base / {os.path.basename(pf)}')
+        log(f'  Mod Manager base: {os.path.basename(pf)}')
     for m, how in inn:
         coop = os.path.join(m.folder, 'coop')
         src = os.path.join(coop, 'source') if how == 'coop/' and os.path.isdir(os.path.join(coop, 'source')) else m.source_dir
@@ -130,6 +135,9 @@ def fingerprint(inn):
     """One line per code file the co-op build can read from the mods: '<sha256> <mod>/<path>', in load order."""
     import hashlib
     lines = []
+    for rel in core.walk_files(os.path.join(HERE, 'coop', 'base')) if os.path.isdir(os.path.join(HERE, 'coop', 'base')) else []:
+        with open(os.path.join(HERE, 'coop', 'base', rel), 'rb') as f:
+            lines.append(f'{hashlib.sha256(f.read().replace(b"\r\n", b"\n")).hexdigest()} base/{rel}')
     for m, how in inn:
         lines.append(f'mod {m.id} {how}')
         for sub in ('patches', 'source', 'coop'):
@@ -146,6 +154,10 @@ def allow_state(coop, inn):
     log switches) or cannot be copied (heap memory), as snapregions.py asks."""
     base = subprocess.run(['git', '-C', coop, 'show', 'HEAD:build/snapshot-allow.txt'], check=True, capture_output=True,
                           text=True, encoding='utf-8').stdout
+    own = os.path.join(HERE, 'coop', 'base', 'snapshot-allow.txt')
+    if os.path.isfile(own):
+        with open(own, encoding='utf-8') as f:
+            base += '\n# --- the Mod Manager base (coop/base/snapshot-allow.txt)\n' + f.read()
     for m, how in inn:
         extra = os.path.join(m.folder, 'coop', 'snapshot-allow.txt')
         if how == 'coop/' and os.path.isfile(extra):

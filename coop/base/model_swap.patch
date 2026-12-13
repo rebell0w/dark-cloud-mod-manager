@@ -1,0 +1,1970 @@
+diff --git a/port/include/game/mds.hpp b/port/include/game/mds.hpp
+index bbbe764..039dcf9 100644
+--- a/port/include/game/mds.hpp
++++ b/port/include/game/mds.hpp
+@@ -4,6 +4,8 @@
+ 
+ #include <libvu0.h>
+ 
++#include <vector>
++
+ #include "dataalloc_fwd.hpp"
+ 
+ namespace dc::game {
+@@ -67,6 +69,13 @@ CFrameVu1 *LoadMDSFile(u_int *data, int attr, int unused);
+  */
+ void LoadMDSFileLOD(CFrameVu1 **frame, u_int **data, CDataAlloc2<1> *alloc, int attr);
+ 
++/**
++ * The frames mods add to the scene at `data` (data/model_gltf.hpp, Additions), which LoadMDSFile and
++ * LoadCollisionFile build after the file's own (from index object_num on): for each, the index in Additions
++ * of the object it is, or -1 for a copy of an object under one.
++ */
++std::vector<int> AddedFrameOwners(u_int *data);
++
+ /**
+  * Turns a collision scene into frames, whose objects carry shapes to be asked questions of rather
+  * than geometry to be drawn.
+diff --git a/port/include/game/mod_animation.hpp b/port/include/game/mod_animation.hpp
+new file mode 100644
+index 0000000..bcfb31b
+--- /dev/null
++++ b/port/include/game/mod_animation.hpp
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include <string_view>
++
++namespace dc::game {
++
++class CFrame;
++class CFrameVu1;
++struct tagMOTION_TYPE;
++struct MOTION_STATE;
++
++/**
++ * Mods' animations (model_gltf::Animations): an animation in a model's .mod.gltf named like one of the game's
++ * actions ("run", "idle", ...) plays in its place. CreateAnimeDataEX tells this which .mot a motion set was made
++ * from (null: none); SetMotionEX has it pose the frames after the game's keys did.
++ */
++void ModAnimationLoaded(tagMOTION_TYPE *motion, const void *mot);
++void ModAnimationApply(CFrame *frame, tagMOTION_TYPE *motion, MOTION_STATE *state);
++
++/**
++ * The local matrix (column-major) the last applied mod animation gave the node `name` of the model whose frames
++ * are `frames`, where the model has no frame of that name (a mod's new bone). False when it gave none.
++ */
++bool ModAnimationLocal(const CFrameVu1 *frames, std::string_view name, float out[16]);
++
++} // namespace dc::game
+diff --git a/port/include/game/skin_replacement.hpp b/port/include/game/skin_replacement.hpp
+new file mode 100644
+index 0000000..3f62f04
+--- /dev/null
++++ b/port/include/game/skin_replacement.hpp
+@@ -0,0 +1,36 @@
++#pragma once
++
++#include <vector>
++
++#include "data/model_gltf.hpp"
++
++namespace dc::game {
++
++class CFrameVu1;
++struct tagFRAME_INF;
++
++/**
++ * A mod's skinned mesh in place of a skinned MDT (model_gltf::ReplacementSkinOf): it bends with the game's bones
++ * as the game animates them. visualvu1 sets it when it builds the replacement (`parts` in the order it drew them)
++ * and forgets it when the MDT draws as the game's own.
++ */
++void SkinReplacementSet(const void *mdt, const std::vector<dc::data::model_gltf::ReplacementPrimitive> &parts);
++void SkinReplacementForget(const void *mdt);
++
++/** An instance's own copy of the MDT (the one the game skins and remakes from): it poses on its own. */
++void SkinReplacementCopied(const void *copy, const void *mdt);
++
++/**
++ * Poses the mesh replacing `mdt` from the bones' current local matrices and the motion's bind matrices (`base`);
++ * MotionProc2 calls it where the game starts skinning the frame `skin` (whose MDT that is). Does nothing for an MDT
++ * without one.
++ */
++void SkinReplacementStep(CFrameVu1 *frames, tagFRAME_INF *frame_info, const float (*base)[4][4], int skin, const void *mdt);
++
++/**
++ * The last pose of the mesh replacing `mdt`: three floats a vertex, false when it has none yet. Normals stay as
++ * built, as the game's own skinned meshes keep theirs.
++ */
++bool SkinReplacementPose(const void *mdt, std::vector<float> &positions);
++
++} // namespace dc::game
+diff --git a/port/src/data/model_gltf.cpp b/port/src/data/model_gltf.cpp
+index ab2361b..d26218a 100644
+--- a/port/src/data/model_gltf.cpp
++++ b/port/src/data/model_gltf.cpp
+@@ -38,8 +38,51 @@ struct Bundle {
+     Json            sidecar;
+ };
+ 
++// A mod's replacement for one MDT: its glTF and the mesh in it.
++struct Replaced {
++    std::shared_ptr<const fastgltf::Asset> asset;
++    std::size_t                            mesh;
++    std::optional<std::size_t>             skin; // a skinned mesh's: the glTF skin it bends with
++    std::vector<std::array<float, 16>>     to_game; // and per joint, its points to the game's (SkinToGame)
++};
++
++} // namespace
++
++// A mod's animations for one .mot, read out of its .mod.gltf: per replaced action, its keys on the .mot's timeline
++// and the channels of the mod's animation of that name.
++struct ModAnimations {
++    struct Channel {
++        std::size_t        node;  // index into nodes
++        int                path;  // 0 translation, 1 rotation, 2 scale
++        int                mode;  // 0 linear, 1 step, 2 cubic spline (in-tangent, value, out-tangent per key)
++        std::vector<float> times;
++        std::vector<float> values;
++    };
++    struct Action {
++        float                start;
++        float                end;
++        std::vector<Channel> channels;
++    };
++    std::vector<std::string>          nodes; // game names
++    std::vector<std::array<float, 10>> rest;  // each node's translation, rotation (x y z w) and scale in the file
++    std::vector<Action>               actions;
++};
++
++namespace {
++
++// The objects mods add to one scene, and the scene's .mod.gltf for their meshes (null: none).
++struct Added {
++    std::vector<AddedObject>               objects;
++    std::shared_ptr<const fastgltf::Asset> asset;
++};
++
+ struct State {
+     std::mutex                                                                  mutex;
++    std::map<std::string, std::shared_ptr<const fastgltf::Asset>>              mods;      // .mod.gltf, null: none
++    std::map<const std::uint8_t *, Replaced>                                    replaced;  // MDT address -> mesh
++    std::map<const std::uint8_t *, Added>                                       added;     // MDS address -> objects
++    std::map<const std::uint8_t *, std::pair<std::size_t, std::shared_ptr<const ModAnimations>>> motions; // .mot address -> size, animations
++    std::set<std::string>                                                       announced;
+     bool                                                                        indexed = false;
+     std::uint64_t                                                               generation = 0;
+     std::map<std::string, Json>                                                 index;
+@@ -110,6 +153,11 @@ void Forget(State &state) {
+     state.rebuilt.clear();
+     state.rebuilt_order.clear();
+     state.rebuilt_bytes = 0;
++    state.mods.clear();
++    state.replaced.clear();
++    state.added.clear();
++    state.motions.clear();
++    state.announced.clear();
+ }
+ 
+ // Stops the game: data whose sources were emptied can't run without the models that rebuild them.
+@@ -145,6 +193,22 @@ void LoadIndex(State &state) {
+     for (const auto &[alias, entry] : index.items()) {
+         state.index.emplace(Key(alias), entry);
+     }
++    // A mod's <name>.models.json beside it adds sources in the same form: a model copied under a new name
++    // (with its own bundle, and so its own .mod.gltf). The disc's entries stay as they are.
++    for (const std::string &file : DataReadListFiles()) {
++        if (file.find('/') != std::string::npos || !file.ends_with(".models.json")) {
++            continue;
++        }
++        std::vector<std::uint8_t> text;
++        const Json added = DataReadReadFile(file, text) ? Json::parse(text.begin(), text.end(), nullptr, false) : Json();
++        if (!added.is_object()) {
++            std::fprintf(stderr, "%s: not a source index\n", file.c_str());
++            continue;
++        }
++        for (const auto &[alias, entry] : added.items()) {
++            state.index.emplace(Key(alias), entry);
++        }
++    }
+ }
+ 
+ // Reads the index, again when the data has been indexed again since.
+@@ -170,18 +234,8 @@ std::string Directory(const std::string &path) {
+ // motions and weights come from one bundle, a placed motion's from two, and a scene file holds many.
+ constexpr std::size_t kKeptBundles = 16;
+ 
+-std::shared_ptr<const Bundle> LoadBundle(State &state, const std::string &path) {
+-    if (auto found = state.bundles.find(path); found != state.bundles.end()) {
+-        std::erase(state.recent, path);
+-        state.recent.push_back(path);
+-        return found->second;
+-    }
+-    std::vector<std::uint8_t> gltf;
+-    std::vector<std::uint8_t> sidecar;
+-    const std::string         stem = path.substr(0, path.size() - std::string_view(".gltf").size());
+-    if (!DataReadReadFile(OnDisk(path), gltf) || !DataReadReadFile(OnDisk(stem + ".game.json"), sidecar)) {
+-        throw std::runtime_error("missing bundle " + path);
+-    }
++// A glTF from the data with its buffers attached (read through the data's own reader).
++fastgltf::Asset ReadGltf(const std::string &path, std::vector<std::uint8_t> &gltf) {
+     auto input = fastgltf::GltfDataBuffer::FromBytes(reinterpret_cast<const std::byte *>(gltf.data()), gltf.size());
+     if (input.error() != fastgltf::Error::None) {
+         throw std::runtime_error("cannot read " + path);
+@@ -195,8 +249,8 @@ std::shared_ptr<const Bundle> LoadBundle(State &state, const std::string &path)
+     if (fastgltf::validate(parsed.get()) != fastgltf::Error::None) {
+         throw std::runtime_error(path + ": invalid glTF");
+     }
+-    auto bundle = std::make_shared<Bundle>(Bundle{std::move(parsed.get()), Json::parse(sidecar.begin(), sidecar.end())});
+-    for (fastgltf::Buffer &buffer : bundle->asset.buffers) {
++    fastgltf::Asset asset = std::move(parsed.get());
++    for (fastgltf::Buffer &buffer : asset.buffers) {
+         const auto *uri = std::get_if<fastgltf::sources::URI>(&buffer.data);
+         if (uri == nullptr) {
+             continue;
+@@ -211,6 +265,22 @@ std::shared_ptr<const Bundle> LoadBundle(State &state, const std::string &path)
+         std::memcpy(storage.bytes.data(), data.data(), data.size());
+         buffer.data = std::move(storage);
+     }
++    return asset;
++}
++
++std::shared_ptr<const Bundle> LoadBundle(State &state, const std::string &path) {
++    if (auto found = state.bundles.find(path); found != state.bundles.end()) {
++        std::erase(state.recent, path);
++        state.recent.push_back(path);
++        return found->second;
++    }
++    std::vector<std::uint8_t> gltf;
++    std::vector<std::uint8_t> sidecar;
++    const std::string         stem = path.substr(0, path.size() - std::string_view(".gltf").size());
++    if (!DataReadReadFile(OnDisk(path), gltf) || !DataReadReadFile(OnDisk(stem + ".game.json"), sidecar)) {
++        throw std::runtime_error("missing bundle " + path);
++    }
++    auto bundle = std::make_shared<Bundle>(Bundle{ReadGltf(path, gltf), Json::parse(sidecar.begin(), sidecar.end())});
+     // Holders keep their bundles alive past an eviction.
+     while (state.recent.size() >= kKeptBundles) {
+         state.bundles.erase(state.recent.front());
+@@ -949,10 +1019,383 @@ std::optional<Place> Member(std::span<const std::uint8_t> bytes, std::string_vie
+     return std::nullopt;
+ }
+ 
++// A mod's glTF beside a bundle (<bundle>.mod.gltf), parsed once; null when there is none or it can't be read.
++std::shared_ptr<const fastgltf::Asset> ModAsset(State &state, const std::string &bundle) {
++    const std::string path = bundle.substr(0, bundle.size() - std::string_view(".gltf").size()) + ".mod.gltf";
++    if (auto found = state.mods.find(path); found != state.mods.end()) {
++        return found->second;
++    }
++    std::shared_ptr<const fastgltf::Asset> asset;
++    if (DataFileExists(OnDisk(path))) {
++        try {
++            std::vector<std::uint8_t> gltf;
++            if (!DataReadReadFile(OnDisk(path), gltf)) {
++                throw std::runtime_error("can't be read");
++            }
++            asset = std::make_shared<const fastgltf::Asset>(ReadGltf(path, gltf));
++        } catch (const std::exception &error) {
++            std::fprintf(stderr, "models: %s: not used: %s\n", path.c_str(), error.what());
++        }
++    }
++    state.mods.emplace(path, asset);
++    return asset;
++}
++
++// Blender renames a repeated name (an object's or a material's) "name.001": the game's name is the part before.
++std::string GameName(std::string_view name) {
++    const std::size_t dot = name.rfind('.');
++    if (dot != std::string_view::npos && dot + 4 == name.size() &&
++        name.find_first_not_of("0123456789", dot + 1) == std::string_view::npos) {
++        name = name.substr(0, dot);
++    }
++    return std::string(name);
++}
++
++// A character's file holds several models with the same part names (Blender makes the later ones "name.001").
++// Each model's top node keeps its own name (the MDS's first object), in Blender too: a model is that node's tree,
++// else the published scene of its index, else the whole file.
++std::vector<std::size_t> ModelNodes(const fastgltf::Asset &asset, std::string_view root, std::optional<std::size_t> model) {
++    std::vector<std::size_t> todo;
++    for (std::size_t i = 0; i < asset.nodes.size() && todo.empty() && !root.empty(); i++) {
++        if (asset.nodes[i].name == root) {
++            todo.push_back(i);
++        }
++    }
++    if (todo.empty() && model && *model < asset.scenes.size() && asset.scenes.size() > 1) {
++        todo.assign(asset.scenes[*model].nodeIndices.begin(), asset.scenes[*model].nodeIndices.end());
++    }
++    std::vector<std::size_t> nodes;
++    if (todo.empty()) {
++        for (std::size_t i = 0; i < asset.nodes.size(); i++) {
++            nodes.push_back(i);
++        }
++    }
++    while (!todo.empty()) {
++        const std::size_t at = todo.back();
++        todo.pop_back();
++        if (at < asset.nodes.size()) {
++            nodes.push_back(at);
++            todo.insert(todo.end(), asset.nodes[at].children.begin(), asset.nodes[at].children.end());
++        }
++    }
++    return nodes;
++}
++
++// Each joint's inverse bind matrix, by joint node (the identity where the skin gives none).
++std::map<std::size_t, fastgltf::math::fmat4x4> InverseBinds(const fastgltf::Asset &asset, const fastgltf::Skin &skin) {
++    std::vector<fastgltf::math::fmat4x4> inverse;
++    if (skin.inverseBindMatrices) {
++        fastgltf::iterateAccessor<fastgltf::math::fmat4x4>(asset, asset.accessors.at(*skin.inverseBindMatrices),
++                                                           [&](const fastgltf::math::fmat4x4 &m) { inverse.push_back(m); });
++    }
++    std::map<std::size_t, fastgltf::math::fmat4x4> out;
++    for (std::size_t j = 0; j < skin.joints.size(); j++) {
++        out[skin.joints[j]] = j < inverse.size() ? inverse[j] : fastgltf::math::fmat4x4();
++    }
++    return out;
++}
++
++// A skinned mesh's points aren't in the same space in every glTF (Blender writes them in its armature's), but a
++// point keeps where it is on its bone: (inverse bind) * point is the same in the mod's file and in the published
++// one, whose points are the game's own. So through each joint the mod's points go to the game's by
++// (published inverse bind)^-1 * (the mod's): the identity for the published file itself. A joint the published
++// skin hasn't goes as the nearest joint above it that both skins have (none: the points are taken as they are).
++std::vector<std::array<float, 16>> SkinToGame(const fastgltf::Asset &mod, std::size_t mod_skin, const fastgltf::Asset &game,
++                                              const std::vector<std::size_t> &game_nodes, const std::string &mesh_name) {
++    std::map<std::string, fastgltf::math::fmat4x4> game_binds;
++    for (const std::size_t i : game_nodes) {
++        if (game.nodes[i].skinIndex && *game.nodes[i].skinIndex < game.skins.size() && GameName(game.nodes[i].name) == mesh_name) {
++            for (const auto &[node, m] : InverseBinds(game, game.skins[*game.nodes[i].skinIndex])) {
++                game_binds.emplace(GameName(game.nodes[node].name), fastgltf::math::inverse(m));
++            }
++            break;
++        }
++    }
++    std::vector<std::optional<std::size_t>> parent(mod.nodes.size());
++    for (std::size_t i = 0; i < mod.nodes.size(); i++) {
++        for (const std::size_t child : mod.nodes[i].children) {
++            if (child < parent.size()) {
++                parent[child] = i;
++            }
++        }
++    }
++    const fastgltf::Skin &skin = mod.skins[mod_skin];
++    const auto            mod_binds = InverseBinds(mod, skin);
++    std::vector<std::array<float, 16>> out;
++    for (const std::size_t joint : skin.joints) {
++        fastgltf::math::fmat4x4 m; // identity
++        int                     guard = 0;
++        for (std::optional<std::size_t> at = joint; at && *at < mod.nodes.size() && guard < 256; at = parent[*at], guard++) {
++            const auto game_bind = game_binds.find(GameName(mod.nodes[*at].name));
++            const auto mod_bind = mod_binds.find(*at);
++            if (game_bind != game_binds.end() && mod_bind != mod_binds.end()) {
++                m = game_bind->second * mod_bind->second;
++                break;
++            }
++        }
++        std::array<float, 16> a;
++        for (int c = 0; c < 4; c++) {
++            for (int r = 0; r < 4; r++) {
++                a[c * 4 + r] = m[c][r];
++            }
++        }
++        out.push_back(a);
++    }
++    return out;
++}
++
++// Where the file's MDS `place` keeps each object's MDT, every object a mod's glTF has a mesh for (by node
++// name; a node without a mesh lends its name to its first child with one, as a shear helper does).
++void RegisterReplacements(State &state, const std::string &alias, const Json &entry, std::span<std::uint8_t> place) {
++    if (KindOf(entry) != SourceKind::Model || !entry.contains("bundle")) {
++        return;
++    }
++    const auto asset = ModAsset(state, entry.at("bundle").get<std::string>());
++    if (asset == nullptr) {
++        return;
++    }
++    if (place.size() < 16) {
++        return;
++    }
++    std::string                root_name;
++    std::optional<std::size_t> model;
++    if (entry.contains("index")) {
++        const std::size_t first = dcdata::Le32(place.data() + 12);
++        if (first + 40 <= place.size()) {
++            const char *root = reinterpret_cast<const char *>(place.data() + first + 8);
++            root_name.assign(root, strnlen(root, 32));
++        }
++        model = entry.at("index").get<std::size_t>();
++    }
++    const std::vector<std::size_t> nodes = entry.contains("index") ? ModelNodes(*asset, root_name, model)
++                                                                   : ModelNodes(*asset, {}, std::nullopt);
++    // A skinned mesh bends with the game's bones (by their names) as the game animates them.
++    std::unordered_map<std::string, Replaced> meshes;
++    auto take = [&](const std::string &name, const fastgltf::Node &node) {
++        Replaced replaced{asset, *node.meshIndex, std::nullopt, {}};
++        if (node.skinIndex && *node.skinIndex < asset->skins.size() && !meshes.contains(name)) {
++            try {
++                const auto game = LoadBundle(state, entry.at("bundle").get<std::string>());
++                replaced.to_game = SkinToGame(*asset, *node.skinIndex, game->asset,
++                                              ModelNodes(game->asset, root_name, model), name);
++                replaced.skin = *node.skinIndex;
++            } catch (const std::exception &error) {
++                std::fprintf(stderr, "models: %s: the skin of %s can't be read: %s\n", alias.c_str(), name.c_str(), error.what());
++                return;
++            }
++        }
++        meshes.emplace(name, std::move(replaced));
++    };
++    for (const std::size_t i : nodes) {
++        if (asset->nodes[i].meshIndex) {
++            take(GameName(asset->nodes[i].name), asset->nodes[i]);
++        }
++    }
++    for (const std::size_t i : nodes) {
++        const fastgltf::Node &node = asset->nodes[i];
++        for (const std::size_t child : node.children) {
++            if (!node.meshIndex && child < asset->nodes.size() && asset->nodes[child].meshIndex) {
++                take(GameName(node.name), asset->nodes[child]);
++                break;
++            }
++        }
++    }
++    // MDS: object count at 8, first record at 12; a record steps to the next at 4, names itself at 8 and
++    // gives its MDT (from the MDS's start) at 40.
++    const std::uint32_t count = dcdata::Le32(place.data() + 8);
++    std::size_t         at = dcdata::Le32(place.data() + 12);
++    int                 found = 0;
++    for (std::uint32_t i = 0; i < count && at + 48 <= place.size(); i++) {
++        const char         *name = reinterpret_cast<const char *>(place.data() + at + 8);
++        const std::uint32_t mdt = dcdata::Le32(place.data() + at + 40);
++        const auto          mesh = meshes.find(std::string(name, strnlen(name, 32)));
++        if (mdt != 0 && mdt < place.size() && mesh != meshes.end()) {
++            state.replaced[place.data() + mdt] = mesh->second;
++            found++;
++        }
++        const std::uint32_t step = dcdata::Le32(place.data() + at + 4);
++        if (step == 0) {
++            break;
++        }
++        at += step;
++    }
++    if (found > 0 && state.announced.insert(alias).second) {
++        const std::string bundle = entry.at("bundle").get<std::string>();
++        std::fprintf(stderr, "models: %s: %d object(s) in %.*s.mod.gltf (drawn from it where their shape changed)\n", alias.c_str(), found,
++                     static_cast<int>(bundle.size() - 5), bundle.c_str());
++    }
++}
++
++// The animations of a mod's glTF named like the actions of the .mot at `place` (the published glTF's animation
++// names), for the motion player to play in their place (Animations, AnimationPose).
++void RegisterAnimations(State &state, const std::string &alias, const Json &entry, std::span<std::uint8_t> place) {
++    if (KindOf(entry) != SourceKind::Animations || !entry.contains("bundle")) {
++        return;
++    }
++    const auto asset = ModAsset(state, entry.at("bundle").get<std::string>());
++    if (asset == nullptr || asset->animations.empty()) {
++        return;
++    }
++    const auto  bundle = LoadBundle(state, entry.at("bundle").get<std::string>());
++    Json actions; // a copy: value() hands back copies
++    for (const Json &resource : bundle->sidecar.value("resources", Json::object()).value("animations", Json::array())) {
++        if (resource.is_object() && resource.contains("source") && resource["source"].is_string() &&
++            Key(resource["source"].get<std::string>()) == Key(alias) && resource.contains("actions")) {
++            actions = resource["actions"];
++        }
++    }
++    if (!actions.is_array()) {
++        return;
++    }
++    // Only the nodes of this motion's model (a character's file holds several with the same names).
++    std::optional<std::size_t> model;
++    std::string                root;
++    if (entry.contains("index")) {
++        model = entry.at("index").get<std::size_t>();
++        const Json &models = bundle->sidecar.value("models", Json::array());
++        if (*model < models.size() && models[*model].contains("node_offset")) {
++            const std::size_t first = models[*model]["node_offset"].get<std::size_t>();
++            if (first < bundle->asset.nodes.size()) {
++                root = std::string(bundle->asset.nodes[first].name);
++            }
++        }
++    }
++    const std::vector<std::size_t> nodes = ModelNodes(*asset, root, model);
++    const std::set<std::size_t>    mine(nodes.begin(), nodes.end());
++    auto                           found = std::make_shared<ModAnimations>();
++    std::map<std::size_t, std::size_t> node_index;
++    std::vector<std::string>           used;
++    for (const Json &action : actions) {
++        if (!action.is_object() || !action.contains("name") || !action.contains("start") || !action.contains("end")) {
++            continue;
++        }
++        const std::string name = action["name"].get<std::string>();
++        for (const fastgltf::Animation &animation : asset->animations) {
++            if (GameName(animation.name) != name) {
++                continue;
++            }
++            ModAnimations::Action out{action["start"].get<float>(), action["end"].get<float>(), {}};
++            for (const fastgltf::AnimationChannel &channel : animation.channels) {
++                if (!channel.nodeIndex || !mine.contains(*channel.nodeIndex) || channel.samplerIndex >= animation.samplers.size()) {
++                    continue;
++                }
++                const int path = channel.path == fastgltf::AnimationPath::Translation ? 0
++                                 : channel.path == fastgltf::AnimationPath::Rotation  ? 1
++                                 : channel.path == fastgltf::AnimationPath::Scale     ? 2
++                                                                                      : -1;
++                if (path < 0) {
++                    continue;
++                }
++                const fastgltf::AnimationSampler &sampler = animation.samplers[channel.samplerIndex];
++                ModAnimations::Channel            c;
++                c.path = path;
++                c.mode = sampler.interpolation == fastgltf::AnimationInterpolation::Step          ? 1
++                         : sampler.interpolation == fastgltf::AnimationInterpolation::CubicSpline ? 2
++                                                                                                  : 0;
++                fastgltf::iterateAccessor<float>(*asset, asset->accessors.at(sampler.inputAccessor), [&](float t) { c.times.push_back(t); });
++                if (path == 1) {
++                    fastgltf::iterateAccessor<fastgltf::math::fvec4>(*asset, asset->accessors.at(sampler.outputAccessor), [&](auto v) {
++                        c.values.insert(c.values.end(), {v[0], v[1], v[2], v[3]});
++                    });
++                } else {
++                    fastgltf::iterateAccessor<fastgltf::math::fvec3>(*asset, asset->accessors.at(sampler.outputAccessor), [&](auto v) {
++                        c.values.insert(c.values.end(), {v[0], v[1], v[2]});
++                    });
++                }
++                const std::size_t width = (path == 1 ? 4 : 3) * (c.mode == 2 ? 3 : 1);
++                if (c.times.empty() || c.values.size() != c.times.size() * width) {
++                    continue;
++                }
++                auto [at, added] = node_index.emplace(*channel.nodeIndex, found->nodes.size());
++                if (added) {
++                    const fastgltf::Node &node = asset->nodes[*channel.nodeIndex];
++                    std::array<float, 10> trs = {0, 0, 0, 0, 0, 0, 1, 1, 1, 1};
++                    if (const auto *t = std::get_if<fastgltf::TRS>(&node.transform)) {
++                        trs = {t->translation[0], t->translation[1], t->translation[2], t->rotation[0], t->rotation[1],
++                               t->rotation[2],    t->rotation[3],    t->scale[0],       t->scale[1],    t->scale[2]};
++                    } else if (const auto *m = std::get_if<fastgltf::math::fmat4x4>(&node.transform)) {
++                        fastgltf::math::fvec3 scale, translation;
++                        fastgltf::math::fquat rotation;
++                        fastgltf::math::decomposeTransformMatrix(*m, scale, rotation, translation);
++                        trs = {translation[0], translation[1], translation[2], rotation[0], rotation[1],
++                               rotation[2],    rotation[3],    scale[0],       scale[1],    scale[2]};
++                    }
++                    found->nodes.push_back(GameName(node.name));
++                    found->rest.push_back(trs);
++                }
++                c.node = at->second;
++                out.channels.push_back(std::move(c));
++            }
++            if (!out.channels.empty()) {
++                found->actions.push_back(std::move(out));
++                used.push_back(name);
++            }
++            break;
++        }
++    }
++    if (found->actions.empty()) {
++        return;
++    }
++    state.motions[place.data()] = {place.size(), found};
++    if (state.announced.insert(alias).second) {
++        std::string list;
++        for (std::size_t i = 0; i < used.size() && i < 8; i++) {
++            list += (i ? ", " : "") + used[i];
++        }
++        std::fprintf(stderr, "models: %s: %zu animation(s) from the mod's .mod.gltf play in place of the game's (%s%s)\n",
++                     alias.c_str(), used.size(), list.c_str(), used.size() > 8 ? ", ..." : "");
++    }
++}
++
++// The objects `<file>.add.json` adds to the scene at `place`, one of the file's published scenes.
++void RegisterAdditions(State &state, const std::string &file, const Json &entry, const Json &doc,
++                       std::span<std::uint8_t> bytes, std::span<std::uint8_t> place) {
++    if (KindOf(entry) != SourceKind::Model || !entry.contains("bundle") || !doc.is_object() || !doc.contains("objects") ||
++        !doc["objects"].is_array()) {
++        return;
++    }
++    const auto scene = static_cast<std::int64_t>(place.data() - bytes.data());
++    Added      added;
++    for (const Json &object : doc["objects"]) {
++        if (!object.is_object() || !object.contains("scene") || !object["scene"].is_number_integer() ||
++            object["scene"].get<std::int64_t>() != scene) {
++            continue;
++        }
++        const Json  &matrix = object.value("matrix", Json());
++        AddedObject  add;
++        const auto text = [&](const char *key) { return object.contains(key) && object[key].is_string() ? object[key].get<std::string>() : std::string(); };
++        add.copy = text("copy");
++        add.name = object.contains("name") ? text("name") : add.copy;
++        add.parent = text("parent");
++        add.mesh = text("mesh");
++        if (add.copy.empty() || add.name.empty() || add.name.size() > 31 || !matrix.is_array() || matrix.size() != 16 ||
++            !std::all_of(matrix.begin(), matrix.end(), [](const Json &v) { return v.is_number() && std::isfinite(v.get<double>()); })) {
++            std::fprintf(stderr, "rooms: %s.add.json: an object of scene %lld not added: it needs \"copy\", a name of at most 31 "
++                                 "letters and a \"matrix\" of 16 numbers\n", file.c_str(), static_cast<long long>(scene));
++            continue;
++        }
++        for (int i = 0; i < 16; i++) {
++            add.matrix[i] = matrix[i].get<float>();
++        }
++        added.objects.push_back(std::move(add));
++    }
++    if (added.objects.empty()) {
++        return;
++    }
++    if (std::ranges::any_of(added.objects, [](const AddedObject &a) { return !a.mesh.empty(); })) {
++        added.asset = ModAsset(state, entry.at("bundle").get<std::string>());
++    }
++    if (state.announced.insert(file + "#added:" + std::to_string(scene)).second) {
++        std::fprintf(stderr, "rooms: %s: %zu object(s) added to scene %lld from %s.add.json\n", file.c_str(), added.objects.size(),
++                     static_cast<long long>(scene), file.c_str());
++    }
++    state.added[place.data()] = std::move(added);
++}
++
+ // Writes one source back where the disc has it in `bytes`: each "/member" of `rest` enters a pack,
+ // "#offset:n" a scene inside the file or member.
+ void SpliceOne(State &state, const std::string &alias, const Json &entry, const std::string &rest,
+-               std::span<std::uint8_t> bytes) {
++               std::span<std::uint8_t> bytes, const Json &additions) {
+     std::span<std::uint8_t> place = bytes;
+     std::optional<Place>    member;
+     for (std::size_t at = 0; at < rest.size();) {
+@@ -980,6 +1423,11 @@ void SpliceOne(State &state, const std::string &alias, const Json &entry, const
+             member.reset();
+         }
+     }
++    RegisterReplacements(state, alias, entry, place);
++    RegisterAnimations(state, alias, entry, place);
++    if (!additions.is_null()) {
++        RegisterAdditions(state, alias.substr(0, alias.size() - rest.size()), entry, additions, bytes, place);
++    }
+     // Only the bytes the source was converted from, or the zeros stripping left of them, are
+     // replaced: a file a mod or another release changed keeps what it has.
+     const std::size_t size = std::min<std::size_t>(entry.value("size", place.size()), place.size());
+@@ -1031,6 +1479,10 @@ void Splice(std::string_view path, std::span<std::uint8_t> bytes) {
+     State                      &state = Shared();
+     std::lock_guard<std::mutex> lock(state.mutex);
+     Refresh(state);
++    // The buffer holds a new file now: replacements registered inside it before are gone with the old one.
++    state.replaced.erase(state.replaced.lower_bound(bytes.data()), state.replaced.lower_bound(bytes.data() + bytes.size()));
++    state.added.erase(state.added.lower_bound(bytes.data()), state.added.lower_bound(bytes.data() + bytes.size()));
++    state.motions.erase(state.motions.lower_bound(bytes.data()), state.motions.lower_bound(bytes.data() + bytes.size()));
+     std::vector<std::tuple<std::string, std::string, const Json *>> sources;
+     const std::string                                               file = Key(path);
+     for (auto it = state.index.lower_bound(file); it != state.index.end() && it->first.starts_with(file); ++it) {
+@@ -1039,16 +1491,336 @@ void Splice(std::string_view path, std::span<std::uint8_t> bytes) {
+             sources.emplace_back(it->first, std::string(rest), &it->second);
+         }
+     }
++    // Objects mods add to the file's scenes.
++    Json additions;
++    if (!sources.empty() && DataFileExists(std::string(path) + ".add.json")) {
++        std::vector<std::uint8_t> text;
++        if (DataReadReadFile(std::string(path) + ".add.json", text)) {
++            additions = Json::parse(text.begin(), text.end(), nullptr, false);
++        }
++        if (additions.is_discarded() || !additions.is_object() || additions.value("version", 0) != 1 ||
++            !additions.contains("objects") || !additions["objects"].is_array()) {
++            std::fprintf(stderr, "rooms: %.*s.add.json: not used: it must be {\"version\": 1, \"objects\": [...]}\n",
++                         static_cast<int>(path.size()), path.data());
++            additions = Json();
++        }
++    }
+     for (const auto &[alias, rest, entry] : sources) {
+         // Nothing a source can't be rebuilt for reaches the game: the file keeps what it read.
+         try {
+-            SpliceOne(state, alias, *entry, rest, bytes);
++            SpliceOne(state, alias, *entry, rest, bytes, additions);
+         } catch (const std::exception &error) {
+             std::fprintf(stderr, "%s: cannot rebuild from its glTF: %s\n", alias.c_str(), error.what());
+         }
+     }
+ }
+ 
++bool Replacement(const void *mdt, std::vector<ReplacementPrimitive> &out) {
++    State                      &state = Shared();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    const auto                  found = state.replaced.find(static_cast<const std::uint8_t *>(mdt));
++    if (found == state.replaced.end()) {
++        return false;
++    }
++    const fastgltf::Asset &asset = *found->second.asset;
++    out.clear();
++    try {
++        for (const fastgltf::Primitive &primitive : asset.meshes.at(found->second.mesh).primitives) {
++            const auto position = primitive.findAttribute("POSITION");
++            if (position == primitive.attributes.end()) {
++                continue;
++            }
++            ReplacementPrimitive part;
++            if (primitive.materialIndex) {
++                part.material = GameName(asset.materials.at(*primitive.materialIndex).name);
++            }
++            fastgltf::iterateAccessor<fastgltf::math::fvec3>(asset, asset.accessors[position->accessorIndex], [&](auto v) {
++                part.positions.insert(part.positions.end(), {v[0], v[1], v[2]});
++            });
++            const std::size_t vertices = part.positions.size() / 3;
++            if (auto a = primitive.findAttribute("NORMAL"); a != primitive.attributes.end()) {
++                fastgltf::iterateAccessor<fastgltf::math::fvec3>(asset, asset.accessors[a->accessorIndex], [&](auto v) {
++                    part.normals.insert(part.normals.end(), {v[0], v[1], v[2]});
++                });
++            }
++            if (auto a = primitive.findAttribute("TEXCOORD_0"); a != primitive.attributes.end()) {
++                fastgltf::iterateAccessor<fastgltf::math::fvec2>(asset, asset.accessors[a->accessorIndex], [&](auto v) {
++                    part.uvs.insert(part.uvs.end(), {v[0], v[1]});
++                });
++            }
++            if (auto a = primitive.findAttribute("COLOR_0"); a != primitive.attributes.end()) {
++                const fastgltf::Accessor &accessor = asset.accessors[a->accessorIndex];
++                if (accessor.type == fastgltf::AccessorType::Vec3) {
++                    fastgltf::iterateAccessor<fastgltf::math::fvec3>(asset, accessor, [&](auto v) {
++                        part.colours.insert(part.colours.end(), {v[0], v[1], v[2], 1.0f});
++                    });
++                } else {
++                    fastgltf::iterateAccessor<fastgltf::math::fvec4>(asset, accessor, [&](auto v) {
++                        part.colours.insert(part.colours.end(), {v[0], v[1], v[2], v[3]});
++                    });
++                }
++            }
++            if (part.normals.size() != vertices * 3) {
++                part.normals.clear();
++            }
++            if (part.uvs.size() != vertices * 2) {
++                part.uvs.clear();
++            }
++            if (part.colours.size() != vertices * 4) {
++                part.colours.clear();
++            }
++            const auto joints = primitive.findAttribute("JOINTS_0");
++            const auto weights = primitive.findAttribute("WEIGHTS_0");
++            if (found->second.skin && joints != primitive.attributes.end() && weights != primitive.attributes.end()) {
++                const std::size_t count = asset.skins[*found->second.skin].joints.size();
++                fastgltf::iterateAccessor<fastgltf::math::u16vec4>(asset, asset.accessors[joints->accessorIndex], [&](auto v) {
++                    part.joints.insert(part.joints.end(), {v[0], v[1], v[2], v[3]});
++                });
++                fastgltf::iterateAccessor<fastgltf::math::fvec4>(asset, asset.accessors[weights->accessorIndex], [&](auto v) {
++                    part.weights.insert(part.weights.end(), {v[0], v[1], v[2], v[3]});
++                });
++                for (std::size_t i = 0; i < part.joints.size(); i++) {
++                    if (part.joints[i] >= count) { // a joint the skin hasn't: no weight
++                        part.joints[i] = 0;
++                        if (i < part.weights.size()) {
++                            part.weights[i] = 0.0f;
++                        }
++                    }
++                }
++                for (std::size_t v = 0; v + 3 < part.weights.size(); v += 4) {
++                    const float sum = part.weights[v] + part.weights[v + 1] + part.weights[v + 2] + part.weights[v + 3];
++                    for (int k = 0; k < 4; k++) {
++                        part.weights[v + k] = sum > 0.0f ? part.weights[v + k] / sum : (k == 0 ? 1.0f : 0.0f);
++                    }
++                }
++            }
++            if (part.joints.size() != vertices * 4 || part.weights.size() != vertices * 4) {
++                part.joints.clear();
++                part.weights.clear();
++            }
++            std::vector<std::uint32_t> order;
++            if (primitive.indicesAccessor) {
++                fastgltf::iterateAccessor<std::uint32_t>(asset, asset.accessors[*primitive.indicesAccessor],
++                                                         [&](std::uint32_t i) { order.push_back(i); });
++            } else {
++                for (std::uint32_t i = 0; i < vertices; i++) {
++                    order.push_back(i);
++                }
++            }
++            auto add = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) {
++                if (a < vertices && b < vertices && c < vertices) {
++                    part.triangles.insert(part.triangles.end(), {a, b, c});
++                }
++            };
++            if (primitive.type == fastgltf::PrimitiveType::Triangles) {
++                for (std::size_t i = 0; i + 2 < order.size(); i += 3) {
++                    add(order[i], order[i + 1], order[i + 2]);
++                }
++            } else if (primitive.type == fastgltf::PrimitiveType::TriangleStrip) {
++                for (std::size_t i = 0; i + 2 < order.size(); i++) {
++                    if (i % 2 == 0) {
++                        add(order[i], order[i + 1], order[i + 2]);
++                    } else {
++                        add(order[i + 1], order[i], order[i + 2]);
++                    }
++                }
++            } else if (primitive.type == fastgltf::PrimitiveType::TriangleFan) {
++                for (std::size_t i = 1; i + 1 < order.size(); i++) {
++                    add(order[0], order[i], order[i + 1]);
++                }
++            }
++            if (!part.triangles.empty()) {
++                out.push_back(std::move(part));
++            }
++        }
++    } catch (const std::exception &error) {
++        std::fprintf(stderr, "models: a replacement mesh can't be read: %s\n", error.what());
++        out.clear();
++    }
++    return !out.empty();
++}
++
++bool ReplacementSkinOf(const void *mdt, ReplacementSkin &out) {
++    State                      &state = Shared();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    const auto                  found = state.replaced.find(static_cast<const std::uint8_t *>(mdt));
++    if (found == state.replaced.end() || !found->second.skin) {
++        return false;
++    }
++    const fastgltf::Asset &asset = *found->second.asset;
++    const fastgltf::Skin  &skin = asset.skins[*found->second.skin];
++    // Each node's parent: a joint the game hasn't follows the nearest node above it the game has.
++    std::vector<std::optional<std::size_t>> parent(asset.nodes.size());
++    for (std::size_t i = 0; i < asset.nodes.size(); i++) {
++        for (const std::size_t child : asset.nodes[i].children) {
++            if (child < parent.size()) {
++                parent[child] = i;
++            }
++        }
++    }
++    out = {};
++    out.to_game = found->second.to_game;
++    std::map<std::size_t, fastgltf::math::fmat4x4> binds;
++    try {
++        binds = InverseBinds(asset, skin);
++    } catch (const std::exception &) {
++        return false;
++    }
++    auto array = [](const fastgltf::math::fmat4x4 &m) {
++        std::array<float, 16> a;
++        for (int c = 0; c < 4; c++) {
++            for (int r = 0; r < 4; r++) {
++                a[c * 4 + r] = m[c][r];
++            }
++        }
++        return a;
++    };
++    for (const std::size_t joint : skin.joints) {
++        ReplacementJoint        j;
++        fastgltf::math::fmat4x4 below; // from the node at `at` to the joint, by the file's nodes
++        for (std::optional<std::size_t> at = joint; at && *at < asset.nodes.size() && j.names.size() < 256; at = parent[*at]) {
++            const fastgltf::math::fmat4x4 local = fastgltf::getTransformMatrix(asset.nodes[*at], fastgltf::math::fmat4x4());
++            j.names.push_back(GameName(asset.nodes[*at].name));
++            j.locals.push_back(array(local));
++            // The joint's rest relative to this node: by the inverse binds where both are joints (Blender keeps a
++            // bone's rest there, its node may hold a pose), else by the nodes.
++            const auto mine = binds.find(*at);
++            const auto own = binds.find(joint);
++            j.rest.push_back(array(mine != binds.end() && own != binds.end() ? mine->second * fastgltf::math::inverse(own->second) : below));
++            below = local * below;
++        }
++        out.joints.push_back(std::move(j));
++    }
++    return !out.joints.empty();
++}
++
++std::shared_ptr<const ModAnimations> Animations(const void *mot) {
++    State                      &state = Shared();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    const auto *at = static_cast<const std::uint8_t *>(mot);
++    auto        found = state.motions.upper_bound(at);
++    if (found == state.motions.begin()) {
++        return nullptr;
++    }
++    --found;
++    return at < found->first + found->second.first ? found->second.second : nullptr;
++}
++
++bool AnimationPose(const ModAnimations &animations, float key, std::vector<AnimatedNode> &out) {
++    const ModAnimations::Action *action = nullptr;
++    for (const auto &a : animations.actions) {
++        if (a.start <= key && key <= a.end) {
++            action = &a;
++            break;
++        }
++    }
++    if (action == nullptr) {
++        return false;
++    }
++    const float                        time = (key - action->start) / 30.0f; // the published animations' timing
++    std::vector<std::array<float, 10>> trs;
++    std::vector<bool>                  moved(animations.nodes.size(), false);
++    trs = animations.rest;
++    for (const auto &c : action->channels) {
++        const std::size_t width = c.path == 1 ? 4 : 3;
++        const std::size_t step = c.mode == 2 ? width * 3 : width;
++        const std::size_t value = c.mode == 2 ? width : 0; // a cubic spline key's value sits between its tangents
++        std::size_t       k = 0;
++        while (k + 1 < c.times.size() && c.times[k + 1] <= time) {
++            k++;
++        }
++        const std::size_t next = std::min(k + 1, c.times.size() - 1);
++        float             t = 0.0f;
++        if (next != k && c.times[next] > c.times[k] && c.mode != 1) {
++            t = std::clamp((time - c.times[k]) / (c.times[next] - c.times[k]), 0.0f, 1.0f);
++        }
++        if (time < c.times[0]) {
++            t = 0.0f;
++        }
++        const float *a = &c.values[k * step + value];
++        const float *b = &c.values[next * step + value];
++        float       *to = &trs[c.node][c.path == 0 ? 0 : c.path == 1 ? 3 : 7];
++        if (c.path == 1) { // shortest-way spherical
++            float dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
++            const float sign = dot < 0.0f ? -1.0f : 1.0f;
++            dot *= sign;
++            float wa = 1.0f - t;
++            float wb = t;
++            if (dot < 0.9995f) {
++                const float angle = std::acos(std::clamp(dot, -1.0f, 1.0f));
++                wa = std::sin((1.0f - t) * angle) / std::sin(angle);
++                wb = std::sin(t * angle) / std::sin(angle);
++            }
++            float length = 0.0f;
++            for (int i = 0; i < 4; i++) {
++                to[i] = wa * a[i] + wb * sign * b[i];
++                length += to[i] * to[i];
++            }
++            length = std::sqrt(length);
++            for (int i = 0; i < 4 && length > 0.0f; i++) {
++                to[i] /= length;
++            }
++        } else {
++            for (std::size_t i = 0; i < width; i++) {
++                to[i] = a[i] + (b[i] - a[i]) * t;
++            }
++        }
++        moved[c.node] = true;
++    }
++    out.clear();
++    for (std::size_t n = 0; n < animations.nodes.size(); n++) {
++        if (!moved[n]) {
++            continue;
++        }
++        const auto &p = trs[n];
++        const float x = p[3], y = p[4], z = p[5], w = p[6];
++        AnimatedNode node{animations.nodes[n], {}};
++        node.local = {(1 - 2 * (y * y + z * z)) * p[7], (2 * (x * y + z * w)) * p[7], (2 * (x * z - y * w)) * p[7], 0,
++                      (2 * (x * y - z * w)) * p[8], (1 - 2 * (x * x + z * z)) * p[8], (2 * (y * z + x * w)) * p[8], 0,
++                      (2 * (x * z + y * w)) * p[9], (2 * (y * z - x * w)) * p[9], (1 - 2 * (x * x + y * y)) * p[9], 0,
++                      p[0], p[1], p[2], 1};
++        out.push_back(std::move(node));
++    }
++    return true;
++}
++
++std::vector<AddedObject> Additions(const void *mds) {
++    State                      &state = Shared();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    const auto                  found = state.added.find(static_cast<const std::uint8_t *>(mds));
++    return found == state.added.end() ? std::vector<AddedObject>() : found->second.objects;
++}
++
++bool UseAddedMesh(const void *mds, const void *copy, std::string_view mesh) {
++    State                      &state = Shared();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    const auto                  found = state.added.find(static_cast<const std::uint8_t *>(mds));
++    if (found == state.added.end() || found->second.asset == nullptr) {
++        return false;
++    }
++    const fastgltf::Asset &asset = *found->second.asset;
++    for (const fastgltf::Node &node : asset.nodes) {
++        if (GameName(node.name) != mesh) {
++            continue;
++        }
++        std::optional<std::size_t> index;
++        if (node.meshIndex && !node.skinIndex) {
++            index = *node.meshIndex;
++        }
++        for (std::size_t i = 0; !index && i < node.children.size(); i++) {
++            const std::size_t child = node.children[i];
++            if (child < asset.nodes.size() && asset.nodes[child].meshIndex && !asset.nodes[child].skinIndex) {
++                index = *asset.nodes[child].meshIndex;
++            }
++        }
++        if (index) {
++            state.replaced[static_cast<const std::uint8_t *>(copy)] = Replaced{found->second.asset, *index};
++            return true;
++        }
++    }
++    return false;
++}
++
+ void Reset() {
+     State                      &state = Shared();
+     std::lock_guard<std::mutex> lock(state.mutex);
+diff --git a/port/src/data/model_gltf.hpp b/port/src/data/model_gltf.hpp
+index 4fdf7a8..faa47e4 100644
+--- a/port/src/data/model_gltf.hpp
++++ b/port/src/data/model_gltf.hpp
+@@ -1,7 +1,10 @@
+ #pragma once
+ 
++#include <array>
+ #include <cstdint>
++#include <memory>
+ #include <span>
++#include <string>
+ #include <string_view>
+ #include <vector>
+ 
+@@ -31,6 +34,107 @@ const std::vector<std::uint8_t> *Rebuild(std::string_view alias);
+  */
+ void Splice(std::string_view path, std::span<std::uint8_t> bytes);
+ 
++/**
++ * One part of a mesh a mod draws in place of the game's: a glTF primitive as triangles.
++ */
++struct ReplacementPrimitive {
++    std::string                material;  /**< The glTF material's name: the game texture it draws with. */
++    std::vector<float>         positions; /**< Three per vertex, in the object's own space (as published). */
++    std::vector<float>         normals;   /**< Three per vertex, or none. */
++    std::vector<float>         uvs;       /**< Two per vertex, or none. */
++    std::vector<float>         colours;   /**< Four per vertex (1 is the game's neutral), or none. */
++    std::vector<std::uint32_t> triangles; /**< Three vertex indices per triangle. */
++    std::vector<std::uint16_t> joints;    /**< A skinned mesh's: four per vertex, indices into ReplacementSkin::joints. */
++    std::vector<float>         weights;   /**< Four per vertex, adding up to 1 (with joints), else none. */
++};
++
++/**
++ * One joint of a skinned replacement: its node's name, then the names of the nodes above it (Blender's ".NNN"
++ * taken off). The game moves it with the first of them it has a frame of: its own bone, else (a new bone) the
++ * nearest bone above it, through the nodes between as the mod's animation or the file poses them. Matrices are
++ * column-major, one per name: `locals` each node's own as the file has it; `rest` the joint's rest relative to
++ * that node (from the skin's inverse binds where both are joints, else the file's nodes).
++ */
++struct ReplacementJoint {
++    std::vector<std::string>           names;
++    std::vector<std::array<float, 16>> locals;
++    std::vector<std::array<float, 16>> rest;
++};
++
++/**
++ * The skeleton a skinned replacement mesh bends with (ReplacementPrimitive::joints index its joints). The mesh
++ * meets the game's bones in the game's bind pose: `to_game` takes each joint's points to the game's own mesh's
++ * space (the skin frame's, as the MDT has them), whatever space the file keeps them in.
++ */
++struct ReplacementSkin {
++    std::vector<ReplacementJoint>      joints;
++    std::vector<std::array<float, 16>> to_game;
++};
++
++/**
++ * The skin of the replacement for the MDT at `mdt`, when that replacement is a skinned mesh (Replacement's parts
++ * then carry joints and weights). A skinned mesh is used only where its bind shape differs from the game's.
++ */
++bool ReplacementSkinOf(const void *mdt, ReplacementSkin &out);
++
++/**
++ * Mods replace models: beside a published bundle `<name>.gltf`, a `<name>.mod.gltf` (a glTF made from it, in
++ * Blender or anything else) draws each of its meshes in place of the game's mesh of the object with the same
++ * node name, any shape and size. Splice registers them as the file is read; this gives the replacement for the
++ * MDT the game is about to build from (an address inside that file), or false.
++ */
++bool Replacement(const void *mdt, std::vector<ReplacementPrimitive> &out);
++
++/**
++ * An object a mod adds to a scene: a copy of one of the scene's objects (with the objects under it) at a
++ * transform of its own, optionally drawn with a mesh of the scene's .mod.gltf. Mods list them beside the
++ * scene's file in `<file>.add.json`:
++ *   {"version": 1, "objects": [{"scene": 5184, "copy": "candle", "name": "candle2", "parent": "kabe__S",
++ *                               "mesh": "my_lamp", "matrix": [16 numbers]}]}
++ * `scene` is the scene's byte offset in the file (the published bundle's `offset_<n>`); `matrix` is the
++ * local transform as the scene file stores it (row vectors, translation in 12..14). `name` (default: the
++ * copied object's), `parent` (default: the copied object's parent) and `mesh` are optional.
++ */
++struct AddedObject {
++    std::string copy;
++    std::string name;
++    std::string parent;
++    std::string mesh;
++    float       matrix[16] = {};
++};
++
++/**
++ * The objects mods add to the scene (MDS) at `mds`, an address inside a file Splice was given; none for most.
++ */
++std::vector<AddedObject> Additions(const void *mds);
++
++/**
++ * Has the copy of a model the game made for an added object (`copy`, from the scene at `mds`) drawn with
++ * the mod's mesh `mesh` (a node of the scene's .mod.gltf). False when the mod has no such mesh.
++ */
++bool UseAddedMesh(const void *mds, const void *copy, std::string_view mesh);
++
++/**
++ * A mod's animations for one motion file (.mot): each animation of its .mod.gltf named like one of the file's
++ * actions (the published glTF's animation names: "run", "idle", ...) plays in place of that action. Opaque.
++ */
++struct ModAnimations;
++
++/** The mod's animations for the .mot at `mot` (an address inside a file Splice was given), or null. */
++std::shared_ptr<const ModAnimations> Animations(const void *mot);
++
++/** A node's local matrix (column-major) by its name in the game (Blender's ".NNN" taken off). */
++struct AnimatedNode {
++    std::string           name;
++    std::array<float, 16> local;
++};
++
++/**
++ * The pose at key `key` of the .mot's timeline (the game's MOTION_STATE time) when a mod's animation replaces the
++ * action playing there: the local matrix of every node it animates. False when none does.
++ */
++bool AnimationPose(const ModAnimations &animations, float key, std::vector<AnimatedNode> &out);
++
+ /**
+  * Forgets the index, the bundles and every rebuilt file, for when the data changes.
+  */
+diff --git a/port/src/game/dataset.cpp b/port/src/game/dataset.cpp
+index cfeb83b..c195262 100644
+--- a/port/src/game/dataset.cpp
++++ b/port/src/game/dataset.cpp
+@@ -5,16 +5,22 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstring>
+ #include <limits>
++#include <map>
+ #include <memory>
+ #include <print>
+ #include <ranges>
++#include <string>
+ #include <string_view>
++#include <vector>
+ 
++#include "skin_replacement.hpp"
+ #include "boxvu0.hpp"
+ #include "collisionmdt.hpp"
+ #include "data/data_read.hpp"
++#include "data/model_gltf.hpp"
+ #include "dataalloc.hpp"
+ #include "dataread.hpp"
+ #include "frame.hpp"
+@@ -323,6 +329,82 @@ void ArrangeShadowMDT(u_int *data) {
+     }
+ }
+ 
++
++// The frames mods add to a scene (data/model_gltf.hpp, Additions): each a copy of one of the file's objects,
++// then copies of the objects under it. `parent` indexes the whole frame array (the file's frames, then
++// these), -1 for none; `add` is set on a copy's top frame.
++struct AddedFrame {
++    int                                     source;
++    int                                     parent;
++    const dc::data::model_gltf::AddedObject *add;
++};
++
++std::vector<AddedFrame> PlanAddedFrames(MDS_HEADER *header, const std::vector<dc::data::model_gltf::AddedObject> &adds) {
++    std::vector<AddedFrame> out;
++    if (adds.empty()) {
++        return out;
++    }
++    const int  n = static_cast<int>(header->object_num);
++    const auto record = [&](int i) { return AtOffset<MDS_OBJECT>(header, sizeof(MDS_HEADER) + (i * sizeof(MDS_OBJECT))); };
++    const auto name_of = [&](int i) { return std::string_view(record(i)->name, strnlen(record(i)->name, sizeof(record(i)->name))); };
++    const auto find = [&](const std::string &name) {
++        for (int i = 0; i < n; i++) {
++            if (name_of(i) == name) {
++                return i;
++            }
++        }
++        return -1;
++    };
++    for (const auto &add : adds) {
++        const int source = find(add.copy);
++        if (source < 0 || name_of(source).starts_with("func_")) {
++            std::fprintf(stderr, "rooms: no object \"%s\" in the scene to copy\n", add.copy.c_str());
++            continue;
++        }
++        int parent = record(source)->parent;
++        if (!add.parent.empty()) {
++            if (const int named = find(add.parent); named >= 0) {
++                parent = named;
++            } else {
++                std::fprintf(stderr, "rooms: no object \"%s\" to put \"%s\" under; it goes under \"%s\"'s parent\n",
++                             add.parent.c_str(), add.name.c_str(), add.copy.c_str());
++            }
++        }
++        std::map<int, int> made{{source, n + static_cast<int>(out.size())}};
++        out.push_back({source, parent < 0 ? -1 : parent, &add});
++        for (bool more = true; more;) {
++            more = false;
++            for (int i = 0; i < n; i++) {
++                const int up = record(i)->parent;
++                if (made.contains(i) || up < 0 || !made.contains(up) || name_of(i).starts_with("func_")) {
++                    continue;
++                }
++                made[i] = n + static_cast<int>(out.size());
++                out.push_back({i, made[up], nullptr});
++                more = true;
++            }
++        }
++    }
++    return out;
++}
++
++// Builds the added frames after the file's, which they copy: transform, attributes, model and collision
++// are shared with the original, as the game's own frame copies share them.
++void BuildAddedFrames(CFrameVu1 *frames, int n, const std::vector<AddedFrame> &added) {
++    for (std::size_t k = 0; k < added.size(); k++) {
++        const AddedFrame &e = added[k];
++        CFrameVu1        *node = &frames[n + static_cast<int>(k)];
++        *node = frames[e.source];
++        if (e.add != nullptr) {
++            CopyName(node->name, e.add->name.c_str());
++            sceVu0FMATRIX matrix;
++            std::memcpy(matrix, e.add->matrix, sizeof(matrix));
++            node->SetTransMatrix(matrix);
++        }
++        node->SetParent(e.parent < 0 ? nullptr : &frames[e.parent]);
++    }
++}
++
+ } // namespace
+ 
+ void SetFrameAttr(CFrame *frame, int recurse) {
+@@ -472,10 +554,13 @@ CFrameVu1 *LoadMDSFile(u_int *data, CDataAlloc2<1> *alloc, int attr, char **doub
+     auto *header = reinterpret_cast<MDS_HEADER *>(data);
+ 
+     dset_mds_packet = 0;
+-    dset_mds_objnum = header->object_num;
++    const auto  adds = dc::data::model_gltf::Additions(data);
++    const auto  added = PlanAddedFrames(header, adds);
++    const u_int total = header->object_num + static_cast<u_int>(added.size());
++    dset_mds_objnum = static_cast<int>(total);
+ 
+-    u_char *block = alloc->Alloc(static_cast<int>(header->object_num * sizeof(CFrameVu1) / 16));
+-    auto   *frames = new (block) CFrameVu1[header->object_num];
++    u_char *block = alloc->Alloc(static_cast<int>(total * sizeof(CFrameVu1) / 16));
++    auto   *frames = new (block) CFrameVu1[total];
+ 
+     for (u_int i = 0; i < header->object_num; i++) {
+         auto *object = AtOffset<MDS_OBJECT>(header, sizeof(MDS_HEADER) + (i * sizeof(MDS_OBJECT)));
+@@ -536,6 +621,52 @@ CFrameVu1 *LoadMDSFile(u_int *data, CDataAlloc2<1> *alloc, int attr, char **doub
+         }
+     }
+ 
++    BuildAddedFrames(frames, static_cast<int>(header->object_num), added);
++    // An added object drawn with a mod's mesh builds its own model from a copy of the one it copies.
++    for (std::size_t k = 0; k < added.size(); k++) {
++        const AddedFrame &e = added[k];
++        const int         ofs = AtOffset<MDS_OBJECT>(header, sizeof(MDS_HEADER) + (e.source * sizeof(MDS_OBJECT)))->data_ofs;
++        if (e.add == nullptr || e.add->mesh.empty() || ofs == 0) {
++            continue;
++        }
++        auto *source = AtOffset<MDT_HEADER>(header, ofs);
++        auto *copy = reinterpret_cast<MDT_HEADER *>(alloc->Alloc64(static_cast<int>((source->size >> 4) + 1)));
++        std::memcpy(copy, source, source->size);
++        if (!dc::data::model_gltf::UseAddedMesh(data, copy, e.add->mesh)) {
++            std::fprintf(stderr, "rooms: no mesh \"%s\" in the scene's .mod.gltf for \"%s\"; drawn as \"%s\"\n", e.add->mesh.c_str(),
++                         e.add->name.c_str(), e.add->copy.c_str());
++            continue;
++        }
++        CFrameVu1 *node = &frames[header->object_num + k];
++        node->SetVisual(CreateVisual(reinterpret_cast<u_int *>(copy), alloc, attr));
++        // its bound is the mesh's, which may be any size, not the copied object's
++        std::vector<dc::data::model_gltf::ReplacementPrimitive> parts;
++        if (dc::data::model_gltf::Replacement(copy, parts)) {
++            float low[3] = {1e30f, 1e30f, 1e30f}, high[3] = {-1e30f, -1e30f, -1e30f};
++            for (const auto &part : parts) {
++                for (std::size_t i = 0; i + 2 < part.positions.size(); i += 3) {
++                    for (int a = 0; a < 3; a++) {
++                        low[a] = std::min(low[a], part.positions[i + a]);
++                        high[a] = std::max(high[a], part.positions[i + a]);
++                    }
++                }
++            }
++            if (low[0] <= high[0]) {
++                const std::array<const float *, 2> extremes = {low, high};
++                for (int a = 0; a < 3; a++) {
++                    node->min[a] = low[a];
++                    node->max[a] = high[a];
++                }
++                for (int corner = 0; corner < 8; corner++) {
++                    node->corner[corner][0] = extremes[(corner & 1) != 0][0];
++                    node->corner[corner][1] = extremes[(corner & 2) != 0][1];
++                    node->corner[corner][2] = extremes[(corner & 4) != 0][2];
++                    node->corner[corner][3] = 1.0f;
++                }
++            }
++        }
++    }
++
+     return frames;
+ }
+ 
+@@ -587,6 +718,7 @@ CVisualMDTVu1 *CreateVisual(u_int *data, CDataAlloc2<1> *alloc, int attr) {
+         u_char *copy = alloc->Alloc(static_cast<int>((model->size >> 4) + 1));
+         std::memcpy(copy, data, model->size);
+         visual->SetMDTDataAddress(reinterpret_cast<u_int *>(copy));
++        SkinReplacementCopied(copy, data); // a mod's skinned mesh poses from this copy
+ 
+         if ((attr & kAttrCopyOnDraw) != 0) {
+             visual->copy_on_draw = true;
+@@ -633,8 +765,11 @@ CFrameVu1 *LoadCollisionFile(u_int *data, CDataAlloc2<1> *alloc) {
+         return nullptr;
+     }
+ 
+-    u_char *block = alloc->Alloc(static_cast<int>(header->object_num * sizeof(CFrameVu1) / 16));
+-    auto   *frames = new (block) CFrameVu1[header->object_num];
++    const auto  adds = dc::data::model_gltf::Additions(data);
++    const auto  added = PlanAddedFrames(header, adds);
++    const u_int total = header->object_num + static_cast<u_int>(added.size());
++    u_char     *block = alloc->Alloc(static_cast<int>(total * sizeof(CFrameVu1) / 16));
++    auto       *frames = new (block) CFrameVu1[total];
+ 
+     for (u_int i = 0; i < header->object_num; i++) {
+         auto *object = AtOffset<MDS_OBJECT>(header, sizeof(MDS_HEADER) + (i * sizeof(MDS_OBJECT)));
+@@ -667,6 +802,7 @@ CFrameVu1 *LoadCollisionFile(u_int *data, CDataAlloc2<1> *alloc) {
+         }
+     }
+ 
++    BuildAddedFrames(frames, static_cast<int>(header->object_num), added);
+     return frames;
+ }
+ 
+@@ -714,6 +850,18 @@ CCollisionMDT *CreateCollisionMDT(u_int *data, CDataAlloc2<1> *alloc) {
+     return collision;
+ }
+ 
++std::vector<int> AddedFrameOwners(u_int *data) {
++    std::vector<int> out;
++    if (data == nullptr) {
++        return out;
++    }
++    const auto adds = dc::data::model_gltf::Additions(data);
++    for (const AddedFrame &e : PlanAddedFrames(reinterpret_cast<MDS_HEADER *>(data), adds)) {
++        out.push_back(e.add != nullptr ? static_cast<int>(e.add - adds.data()) : -1);
++    }
++    return out;
++}
++
+ CFrameVu1 *LoadMDSFile(u_int *data, int attr, int /*unused*/) {
+     return LoadMDSFile(data, &VisualData, attr, nullptr, nullptr);
+ }
+diff --git a/port/src/game/gameutil.cpp b/port/src/game/gameutil.cpp
+index f4ef0ff..9285127 100644
+--- a/port/src/game/gameutil.cpp
++++ b/port/src/game/gameutil.cpp
+@@ -33,6 +33,8 @@
+ #include "mdt.hpp"
+ #include "mglib.hpp"
+ #include "rect.hpp"
++#include "mod_animation.hpp"
++#include "skin_replacement.hpp"
+ #include "render/draw2d.hpp"
+ #include "render/texture_registry.hpp"
+ #include "snd.hpp"
+@@ -501,6 +503,8 @@ Mot_List *MotionProc2(CFrame *frame, tagMOTION_TYPE *motion, tagFRAME_INF *frame
+         sceVu0UnitMatrix(g_bone_matrix_base);
+         sceVu0InversMatrix(g_bone_matrix_inverse, frame_info[list->frame].matrix);
+         owner->attr.remake_pending = 1;
++        // A mod's skinned mesh in place of this one bends from the same bones (MotionProc has set them).
++        SkinReplacementStep(frames, frame_info, motion->base_matrices, static_cast<int>(list->frame), model);
+         sceVu0UnitMatrix(frame_info[list->target].bone_base_matrix);
+         sceVu0UnitMatrix(frame_info[list->target].bone_matrix);
+     } else {
+@@ -554,6 +558,7 @@ void SetMotionEX(CFrame *frame, tagMOTION_TYPE *motion, MOTION_INFO *info, MOTIO
+         for (list = motion->proc_list; list != nullptr;) {
+             list = MotionProc(frame, state, list);
+         }
++        ModAnimationApply(frame, motion, state); // a mod's animation in place of the game's (mod_animation.hpp)
+ 
+         if (state->look_at != 0) {
+             if (state->look_target != nullptr) {
+@@ -578,6 +583,7 @@ void SetMotionEX(CFrame *frame, tagMOTION_TYPE *motion, MOTION_INFO *info, MOTIO
+     for (list2 = motion->proc_list; list2 != nullptr;) {
+         list2 = MotionProc(frame, state, list2);
+     }
++    ModAnimationApply(frame, motion, state);
+ 
+     if (state->look_at != 0) {
+         if (state->look_target != nullptr) {
+@@ -652,6 +658,7 @@ int CreateAnimeDataEX(tagMOTION_TYPE *motion, CDataAlloc2<1> *arena, MOTION_FILE
+ 
+         motion->proc_list = reversed;
+     }
++    ModAnimationLoaded(motion, files[1].name != nullptr ? files[1].data : nullptr);
+ 
+     if (files[2].name != nullptr) {
+         Mot_List      *list = nullptr;
+diff --git a/port/src/game/mod_animation.cpp b/port/src/game/mod_animation.cpp
+new file mode 100644
+index 0000000..17b469f
+--- /dev/null
++++ b/port/src/game/mod_animation.cpp
+@@ -0,0 +1,140 @@
++#include "mod_animation.hpp"
++
++#include <array>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <vector>
++
++#include "data/model_gltf.hpp"
++#include "frame.hpp"
++#include "framevu1.hpp"
++#include "gameutil.hpp"
++
++namespace dc::game {
++
++namespace {
++
++namespace model_gltf = dc::data::model_gltf;
++
++struct Played {
++    std::shared_ptr<const model_gltf::ModAnimations> animations;
++    const CFrameVu1                                 *named_for = nullptr; // the frames `frame_of` was made for
++    std::unordered_map<std::string, int>             frame_of;
++};
++
++std::mutex                                                                       g_mutex;
++std::unordered_map<const tagMOTION_TYPE *, Played>                               g_played;
++std::unordered_map<const CFrameVu1 *, std::unordered_map<std::string, std::array<float, 16>>> g_new_bones;
++
++std::string_view FrameName(const CFrame &frame) {
++    std::string_view name(frame.name, strnlen(frame.name, sizeof(frame.name)));
++    if (const std::size_t flags = name.find("__"); flags != std::string_view::npos) {
++        name = name.substr(0, flags);
++    }
++    return name;
++}
++
++void Pose(std::vector<model_gltf::AnimatedNode> &pose, const model_gltf::ModAnimations &animations, float key) {
++    if (!model_gltf::AnimationPose(animations, key, pose)) {
++        pose.clear();
++    }
++}
++
++} // namespace
++
++void ModAnimationLoaded(tagMOTION_TYPE *motion, const void *mot) {
++    auto            animations = mot != nullptr ? model_gltf::Animations(mot) : nullptr;
++    std::lock_guard lock(g_mutex);
++    if (animations == nullptr) {
++        g_played.erase(motion);
++        return;
++    }
++    g_played[motion] = Played{std::move(animations), nullptr, {}};
++}
++
++void ModAnimationApply(CFrame *frame, tagMOTION_TYPE *motion, MOTION_STATE *state) {
++    std::lock_guard lock(g_mutex);
++    const auto      found = g_played.find(motion);
++    if (found == g_played.end()) {
++        return;
++    }
++    Played &played = found->second;
++    auto   *frames = static_cast<CFrameVu1 *>(frame);
++    if (played.named_for != frames) {
++        played.frame_of.clear();
++        const int count = frames[0].GetFrameNum();
++        for (int k = 0; k < count; k++) {
++            played.frame_of.emplace(std::string(FrameName(frames[k])), k);
++        }
++        played.named_for = frames;
++    }
++    // Blending into a motion, the game's pose goes from where the last one stood (time) to the new one's first key
++    // (next_frame); a mod's animation takes the place of either end it replaces.
++    std::vector<model_gltf::AnimatedNode> from;
++    std::vector<model_gltf::AnimatedNode> to;
++    float                                 blend = 0.0f;
++    if (state->blending) {
++        Pose(from, *played.animations, state->time);
++        Pose(to, *played.animations, static_cast<float>(state->next_frame));
++        blend = state->blend;
++    } else {
++        Pose(to, *played.animations, state->time);
++        blend = 1.0f;
++    }
++    auto &new_bones = g_new_bones[frames];
++    new_bones.clear();
++    if (from.empty() && to.empty()) {
++        return;
++    }
++    // Each node: its pose at both ends (the game's where no mod animation moves it), mixed by the blend.
++    std::unordered_map<std::string, std::array<std::array<float, 16>, 2>> ends;
++    std::unordered_map<std::string, std::array<bool, 2>>                  given;
++    for (int side = 0; side < 2; side++) {
++        for (const auto &node : side == 0 ? from : to) {
++            ends[node.name][side] = node.local;
++            given[node.name][side] = true;
++        }
++    }
++    for (auto &[name, pair] : ends) {
++        const auto frame_at = played.frame_of.find(name);
++        std::array<float, 16> game{};
++        if (frame_at != played.frame_of.end()) {
++            std::memcpy(game.data(), frames[frame_at->second].local, sizeof(game));
++        }
++        for (int side = 0; side < 2; side++) {
++            if (!given[name][side]) {
++                pair[side] = frame_at != played.frame_of.end() ? game : pair[1 - side];
++            }
++        }
++        std::array<float, 16> local;
++        for (int i = 0; i < 16; i++) {
++            local[i] = pair[0][i] + (pair[1][i] - pair[0][i]) * blend;
++        }
++        if (frame_at == played.frame_of.end()) {
++            new_bones[name] = local;
++            continue;
++        }
++        std::memcpy(frames[frame_at->second].local, local.data(), sizeof(local));
++        frames[frame_at->second].world_valid = false;
++    }
++}
++
++bool ModAnimationLocal(const CFrameVu1 *frames, std::string_view name, float out[16]) {
++    std::lock_guard lock(g_mutex);
++    const auto      found = g_new_bones.find(frames);
++    if (found == g_new_bones.end()) {
++        return false;
++    }
++    const auto node = found->second.find(std::string(name));
++    if (node == found->second.end()) {
++        return false;
++    }
++    std::memcpy(out, node->second.data(), sizeof(float) * 16);
++    return true;
++}
++
++} // namespace dc::game
+diff --git a/port/src/game/skin_replacement.cpp b/port/src/game/skin_replacement.cpp
+new file mode 100644
+index 0000000..13666d3
+--- /dev/null
++++ b/port/src/game/skin_replacement.cpp
+@@ -0,0 +1,251 @@
++#include "skin_replacement.hpp"
++
++#include <array>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++
++#include "frame.hpp"
++#include "framevu1.hpp"
++#include "gameutil.hpp"
++#include "mod_animation.hpp"
++
++namespace dc::game {
++
++namespace {
++
++namespace model_gltf = dc::data::model_gltf;
++
++// Column-major, as glTF and vu0::Apply have them: m[column][row].
++using Matrix = std::array<std::array<float, 4>, 4>;
++
++Matrix Identity() {
++    Matrix m{};
++    for (int i = 0; i < 4; i++) {
++        m[i][i] = 1.0f;
++    }
++    return m;
++}
++
++Matrix FromArray(const std::array<float, 16> &a) {
++    Matrix m;
++    std::memcpy(m.data(), a.data(), sizeof(float) * 16);
++    return m;
++}
++
++Matrix FromGame(const float g[4][4]) {
++    Matrix m;
++    std::memcpy(m.data(), g, sizeof(float) * 16);
++    return m;
++}
++
++// a * b: b is applied first (MulMatrix's order).
++Matrix Mul(const Matrix &a, const Matrix &b) {
++    Matrix c{};
++    for (int col = 0; col < 4; col++) {
++        for (int row = 0; row < 4; row++) {
++            c[col][row] = a[0][row] * b[col][0] + a[1][row] * b[col][1] + a[2][row] * b[col][2] + a[3][row] * b[col][3];
++        }
++    }
++    return c;
++}
++
++Matrix Inverse(const Matrix &m) {
++    // General 4x4 inverse (cofactors).
++    const float *a = &m[0][0];
++    float        inv[16];
++    inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
++    inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
++    inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
++    inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
++    inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
++    inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
++    inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
++    inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
++    inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
++    inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
++    inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
++    inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
++    inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
++    inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
++    inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
++    inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
++    const float det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
++    Matrix      out;
++    if (std::fabs(det) < 1e-12f) {
++        return Identity();
++    }
++    for (int i = 0; i < 16; i++) {
++        (&out[0][0])[i] = inv[i] / det;
++    }
++    return out;
++}
++
++struct Skinned {
++    std::vector<float>         positions;     // bind, three a vertex
++    std::vector<std::uint16_t> joints;        // four a vertex
++    std::vector<float>         weights;       // four a vertex
++    model_gltf::ReplacementSkin skin;
++    const void                *bound_for = nullptr; // the frames `bound` was found in
++    std::vector<int>           bound;               // each joint's frame (-1: none: it stays with the skin's parent)
++    std::vector<std::size_t>   above;               // and which of its names that frame is (0: its own; more: a new bone)
++    std::vector<float>         posed_positions;
++};
++
++std::mutex                                      g_mutex;
++std::unordered_map<const void *, Skinned>       g_skinned;
++
++// The frame name without the "__" attribute part.
++std::string_view FrameName(const CFrame &frame) {
++    std::string_view name(frame.name, strnlen(frame.name, sizeof(frame.name)));
++    if (const std::size_t flags = name.find("__"); flags != std::string_view::npos) {
++        name = name.substr(0, flags);
++    }
++    return name;
++}
++
++void Bind(Skinned &skinned, CFrameVu1 *frames) {
++    const int count = frames[0].GetFrameNum();
++    std::unordered_map<std::string_view, int> by_name;
++    for (int k = 0; k < count; k++) {
++        by_name.emplace(FrameName(frames[k]), k);
++    }
++    skinned.bound.clear();
++    skinned.above.clear();
++    int missing = 0;
++    for (const model_gltf::ReplacementJoint &joint : skinned.skin.joints) {
++        int         frame = -1;
++        std::size_t at = 0;
++        for (std::size_t i = 0; i < joint.names.size() && frame < 0; i++) {
++            if (auto found = by_name.find(joint.names[i]); found != by_name.end()) {
++                frame = found->second;
++                at = i;
++            }
++        }
++        missing += frame < 0 ? 1 : 0;
++        skinned.bound.push_back(frame);
++        skinned.above.push_back(at);
++    }
++    if (missing > 0) {
++        std::fprintf(stderr, "models: a skinned replacement has %d joint(s) under no bone of the model: they stay still\n", missing);
++    }
++    skinned.bound_for = frames;
++}
++
++} // namespace
++
++void SkinReplacementSet(const void *mdt, const std::vector<dc::data::model_gltf::ReplacementPrimitive> &parts) {
++    Skinned skinned;
++    if (!model_gltf::ReplacementSkinOf(mdt, skinned.skin)) {
++        SkinReplacementForget(mdt);
++        return;
++    }
++    for (const auto &part : parts) {
++        const std::size_t vertices = part.positions.size() / 3;
++        skinned.positions.insert(skinned.positions.end(), part.positions.begin(), part.positions.end());
++        if (part.joints.size() == vertices * 4) {
++            skinned.joints.insert(skinned.joints.end(), part.joints.begin(), part.joints.end());
++            skinned.weights.insert(skinned.weights.end(), part.weights.begin(), part.weights.end());
++        } else { // a part without weights: on the first joint
++            for (std::size_t v = 0; v < vertices; v++) {
++                skinned.joints.insert(skinned.joints.end(), {0, 0, 0, 0});
++                skinned.weights.insert(skinned.weights.end(), {1.0f, 0.0f, 0.0f, 0.0f});
++            }
++        }
++    }
++    std::lock_guard lock(g_mutex);
++    g_skinned[mdt] = std::move(skinned);
++}
++
++void SkinReplacementForget(const void *mdt) {
++    std::lock_guard lock(g_mutex);
++    g_skinned.erase(mdt);
++}
++
++void SkinReplacementCopied(const void *copy, const void *mdt) {
++    std::lock_guard lock(g_mutex);
++    const auto      found = g_skinned.find(mdt);
++    if (found == g_skinned.end()) {
++        g_skinned.erase(copy);
++        return;
++    }
++    Skinned skinned = found->second;
++    g_skinned[copy] = std::move(skinned);
++}
++
++void SkinReplacementStep(CFrameVu1 *frames, tagFRAME_INF *frame_info, const float (*base)[4][4], int skin, const void *mdt) {
++    std::lock_guard lock(g_mutex);
++    const auto      found = g_skinned.find(mdt);
++    if (found == g_skinned.end()) {
++        return;
++    }
++    Skinned &skinned = found->second;
++    if (skinned.bound_for != frames) {
++        Bind(skinned, frames);
++    }
++    // As the game skins (MotionProc2): a point of the mesh as it stands in the bind pose, in the skin frame's space
++    // (to_game takes the mod's points there), moves with a bone as (the bone now) times (the bone in the bind pose)^-1, both chained from the skin's parent:
++    // the frames' local matrices now, the motion's bind matrices (.bbp) for the bind pose.
++    const int           root = frame_info[skin].parent_frame;
++    const int           count = frames[0].GetFrameNum();
++    const Matrix        local = FromGame(frame_info[skin].matrix);
++    const Matrix        unskin = Inverse(local);
++    std::vector<Matrix> now(skinned.bound.size());
++    for (std::size_t j = 0; j < skinned.bound.size(); j++) {
++        Matrix chain = Identity();
++        Matrix bind = Identity();
++        for (int k = skinned.bound[j], guard = 0; k >= 0 && k < count && k != root && guard < 256; guard++) {
++            chain = Mul(FromGame(frames[k].local), chain);
++            bind = Mul(FromGame(base[k]), bind);
++            k = frame_info[k].parent_frame;
++        }
++        const Matrix to_game = j < skinned.skin.to_game.size() ? FromArray(skinned.skin.to_game[j]) : Identity();
++        // A new bone (a joint under the frame at names[a], a > 0): to_game took its points to that frame's space as
++        // they rest; they move by the nodes between as they stand now (the mod's animation, else the file) against
++        // the bone's rest there.
++        Matrix                                below = Identity();
++        const model_gltf::ReplacementJoint   &joint = skinned.skin.joints[j];
++        const std::size_t                     a = skinned.above[j];
++        if (skinned.bound[j] >= 0 && a > 0 && a < joint.rest.size()) {
++            for (std::size_t i = a; i-- > 0;) {
++                std::array<float, 16> animated;
++                below = Mul(below, ModAnimationLocal(frames, joint.names[i], animated.data()) ? FromArray(animated) : FromArray(joint.locals[i]));
++            }
++            below = Mul(below, Inverse(FromArray(joint.rest[a])));
++        }
++        now[j] = Mul(Mul(Mul(Mul(Mul(unskin, chain), below), Inverse(bind)), local), to_game);
++    }
++    const std::size_t vertices = skinned.positions.size() / 3;
++    skinned.posed_positions.assign(vertices * 3, 0.0f);
++    for (std::size_t v = 0; v < vertices; v++) {
++        const float *p = &skinned.positions[v * 3];
++        float       *out = &skinned.posed_positions[v * 3];
++        for (int i = 0; i < 4; i++) {
++            const float w = skinned.weights[v * 4 + i];
++            const auto  j = skinned.joints[v * 4 + i];
++            if (w == 0.0f || j >= now.size()) {
++                continue;
++            }
++            const Matrix &m = now[j];
++            for (int r = 0; r < 3; r++) {
++                out[r] += w * (m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r]);
++            }
++        }
++    }
++}
++
++bool SkinReplacementPose(const void *mdt, std::vector<float> &positions) {
++    std::lock_guard lock(g_mutex);
++    const auto      found = g_skinned.find(mdt);
++    if (found == g_skinned.end() || found->second.posed_positions.empty()) {
++        return false;
++    }
++    positions = found->second.posed_positions;
++    return true;
++}
++
++} // namespace dc::game
+diff --git a/port/src/game/visualvu1.cpp b/port/src/game/visualvu1.cpp
+index f359107..ee2dfa6 100644
+--- a/port/src/game/visualvu1.cpp
++++ b/port/src/game/visualvu1.cpp
+@@ -9,6 +9,7 @@
+ #include <string>
+ #include <string_view>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <utility>
+ #include <vector>
+ 
+@@ -25,6 +26,8 @@
+ #include "tim2.hpp"
+ #include "visual.hpp"
+ #include "vu0_ops.hpp"
++#include "data/model_gltf.hpp"     // Mod Manager base: mods' own meshes
++#include "skin_replacement.hpp"    // and their skinned ones
+ 
+ unsigned int *CoopWorldsSceneModel(uint32_t print); // coop-b1lesson (coop/coop_worlds.hpp)
+ unsigned int *CoopTownVillagerModel(uint32_t print); // coop-villagerinvis (coop/coop_town.cpp)
+@@ -983,6 +986,114 @@ int CVisualVu1::DrawVu1(u_int * /*packet*/, float (*matrix)[4], RenderInfo *info
+ // Every {v, n, uv[, colour]} entry of a strip becomes one vertex; strips (GS prim 4) become lists
+ // wound as their first triangle, other prims are lists already. A strip whose material is -1 keeps
+ // the previous strip's material and texture, as VU1's memory did.
++namespace {
++
++// Blocks built from a mod's replacement mesh: the game's skinning and morphs rewrite the MDT's own
++// vertices, which aren't these, so a remake leaves them as built (the mesh moves with its object).
++std::unordered_set<const void *> &ReplacedBlocks() {
++    static std::unordered_set<const void *> blocks;
++    return blocks;
++}
++
++// A mod's mesh in place of the MDT's: each part draws with the MDT material whose texture its material
++// names, else that texture if the game has it loaded, else the MDT's first material.
++void BuildReplacement(Draw3DVisual &visual, const MdtView &view,
++                      const std::vector<dc::data::model_gltf::ReplacementPrimitive> &parts) {
++    int materials = 0;
++    u_int *index = view.strip;
++    for (int s = 0; s < view.strips; s++) {
++        materials = std::max(materials, static_cast<int>(index[2]) + 1);
++        index += 3 + index[1] * view.stride;
++    }
++    std::vector<TextureRun> runs;
++    for (const auto &part : parts) {
++        visual.vertex_colour = visual.vertex_colour || !part.colours.empty();
++    }
++    for (const auto &part : parts) {
++        int found = -1;
++        for (int m = 0; m < materials && found < 0; m++) {
++            if (part.material == std::string_view(view.materials[m].texture, strnlen(view.materials[m].texture, 44))) {
++                found = m;
++            }
++        }
++        const MDT_MATERIAL *material = found >= 0 ? &view.materials[found] : materials > 0 ? &view.materials[0] : nullptr;
++        char                name[44] = {};
++        std::memcpy(name, part.material.data(), std::min<std::size_t>(part.material.size(), sizeof(name) - 1));
++        int handle = TexManager.GetTextureHandle(name, -1);
++        if (handle < 0 && material != nullptr) {
++            std::memcpy(name, material->texture, sizeof(name));
++            handle = TexManager.GetTextureHandle(name, -1);
++        }
++        Draw3DStrip strip = {};
++        strip.texture = handle;
++        strip.texture_name = handle >= 0 ? TexManager.GetTexture(handle)->name : "";
++        strip.tex0 = TexManager.GetTexture(handle)->tex0;
++        strip.tex1 = TexManager.GetTexture(handle)->tex1;
++        if (material != nullptr) {
++            TakeMaterial(strip, *material);
++        }
++        float su = 1.0f;
++        float sv = 1.0f;
++        UvScale(strip, su, sv);
++        const auto        first_vertex = static_cast<uint32_t>(visual.vertices.size());
++        const std::size_t count = part.positions.size() / 3;
++        for (std::size_t i = 0; i < count; i++) {
++            gfx::Vertex3D vertex = {};
++            std::memcpy(vertex.position, &part.positions[i * 3], sizeof(float) * 3);
++            if (!part.normals.empty()) {
++                std::memcpy(vertex.normal, &part.normals[i * 3], sizeof(float) * 3);
++            }
++            if (!part.uvs.empty()) {
++                vertex.uv[0] = part.uvs[i * 2] * su;
++                vertex.uv[1] = part.uvs[i * 2 + 1] * sv;
++            }
++            for (int c = 0; c < 4; c++) {
++                vertex.color[c] = part.colours.empty() ? 0x80 : ColourByte(part.colours[i * 4 + c]);
++            }
++            visual.vertices.push_back(vertex);
++        }
++        runs.push_back({.first_vertex = first_vertex, .count = static_cast<uint32_t>(count), .texture = strip.texture});
++        strip.first_index = static_cast<uint32_t>(visual.indices.size());
++        for (const uint32_t corner : part.triangles) {
++            visual.indices.push_back(first_vertex + corner);
++        }
++        strip.index_count = static_cast<uint32_t>(visual.indices.size()) - strip.first_index;
++        visual.strips.push_back(strip);
++    }
++    SpanWholeTexture(visual, runs);
++}
++
++// True when a replacement has exactly the MDT's points (Blender exports every object, edited or not):
++// those stay the game's own mesh, which keeps skinning, cloth and morphs working on them.
++bool SameShape(const MdtView &view, const std::vector<dc::data::model_gltf::ReplacementPrimitive> &parts) {
++    using Point = std::array<long, 3>;
++    auto key = [](const float *p) {
++        return Point{std::lround(p[0] * 1024.0f), std::lround(p[1] * 1024.0f), std::lround(p[2] * 1024.0f)};
++    };
++    std::vector<Point> mine;
++    std::vector<Point> game;
++    for (const auto &part : parts) {
++        for (std::size_t i = 0; i + 2 < part.positions.size(); i += 3) {
++            mine.push_back(key(&part.positions[i]));
++        }
++    }
++    u_int *index = view.strip;
++    for (int s = 0; s < view.strips; s++) {
++        const u_int count = index[1];
++        index += 3;
++        for (u_int i = 0; i < count; i++, index += view.stride) {
++            game.push_back(key(view.vertex[index[0]]));
++        }
++    }
++    for (auto *points : {&mine, &game}) {
++        std::sort(points->begin(), points->end());
++        points->erase(std::unique(points->begin(), points->end()), points->end());
++    }
++    return mine == game;
++}
++
++} // namespace
++
+ int CVisualVu1::CreateVUdataFromMDT(u_int *block, u_int *data, int /*unknown0*/, int /*unknown1*/) {
+     const dc::platform::load_profile::Span profile(dc::platform::load_profile::Kind::Visual);
+     vu_data = block;
+@@ -997,6 +1108,18 @@ int CVisualVu1::CreateVUdataFromMDT(u_int *block, u_int *data, int /*unknown0*/,
+     block[10] = static_cast<unsigned int>(reinterpret_cast<uintptr_t>(data) >> 32);
+     block[11] = visual.source_print;
+     visual.vertex_colour = view.colour != nullptr;
++    if (std::vector<dc::data::model_gltf::ReplacementPrimitive> parts;
++        dc::data::model_gltf::Replacement(data, parts) && !SameShape(view, parts)) {
++        visual.vertex_colour = false;
++        BuildReplacement(visual, view, parts);
++        ReplacedBlocks().insert(block);
++        SkinReplacementSet(data, parts);
++        visual.cache_strip_runs_on_finish = true;
++        Draw3DFinishVisual(visual);
++        return vu_size;
++    }
++    ReplacedBlocks().erase(block);
++    SkinReplacementForget(data);
+ 
+     Draw3DStrip             current;
+     std::vector<TextureRun> runs;
+@@ -1074,6 +1197,20 @@ int CVisualVu1::CreateVUdataFromMDTRemake(u_int *block, u_int *data, int /*unkno
+     if (visual == nullptr) {
+         return vu_size;
+     }
++    if (ReplacedBlocks().contains(block)) {
++        // A mod's skinned mesh takes its pose from SkinReplacementStep; any other replacement stays as built.
++        std::vector<float> positions;
++        if (SkinReplacementPose(data, positions) && positions.size() == visual->vertices.size() * 3) {
++            for (std::size_t v = 0; v < visual->vertices.size(); v++) {
++                std::memcpy(visual->vertices[v].position, &positions[v * 3], sizeof(float) * 3);
++            }
++            Draw3DInvalidateStripRuns(*visual);
++            if (visual->mesh != gfx::kNullMesh) {
++                gfx::UpdateMeshVertices(visual->mesh, 0, visual->vertices);
++            }
++        }
++        return vu_size;
++    }
+     MdtView view = View(data);
+     u_int  *index = view.strip;
+     size_t  vertex = 0;

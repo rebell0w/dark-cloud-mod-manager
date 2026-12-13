@@ -1,0 +1,7 @@
+# The Mod Manager base in co-op (coop/base/model_swap.patch): each copy's own draw caches, keyed by this PC's addresses
+# (models, motions and frames) and rebuilt from the same data on every copy; carried, a joiner would read the host's.
+!ps2:dc::game::(anonymous_namespace)::g_skinned
+!ps2:dc::game::(anonymous_namespace)::g_played
+!ps2:dc::game::(anonymous_namespace)::g_new_bones
+!ps2:dc::game::(anonymous_namespace)::g_mutex
+!ps2:dc::game::(anonymous_namespace)::ReplacedBlocks()::blocks
