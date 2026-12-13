@@ -21,7 +21,7 @@ index 9e11b32..ab80e8b 100644
 +++ b/build/version.txt
 @@ -1 +1 @@
 -0.3.1
-+0.3.1.20
++0.3.1.21
 diff --git a/launcher/launcher.cpp b/launcher/launcher.cpp
 index 87b066b..d1eb8f4 100644
 --- a/launcher/launcher.cpp
@@ -183,3 +183,30 @@ index bf8747b..4d36459 100644
  
      // (coop-memberstage4: her member before the trade, read before its writes: whether her copy's game player is her body on the floor)
      const int member_before = TownPlayerMember();
+diff --git a/build/statelint-baseline.txt b/build/statelint-baseline.txt
+index d8a672b..4b8f517 100644
+--- a/build/statelint-baseline.txt
++++ b/build/statelint-baseline.txt
+@@ -67,7 +67,6 @@ coop_worlds.cpp:g_door_yes_building
+ coop_worlds.cpp:g_flags_local
+ coop_worlds.cpp:g_floor_arrival
+ coop_worlds.cpp:g_floor_start_wait
+-coop_worlds.cpp:g_floor_started_key
+ coop_worlds.cpp:g_floor_started_prev
+ coop_worlds.cpp:g_force_coming
+ coop_worlds.cpp:g_force_sent
+diff --git a/src/coop/coop_worlds.cpp b/src/coop/coop_worlds.cpp
+index 4a82709..ed2f405 100644
+--- a/src/coop/coop_worlds.cpp
++++ b/src/coop/coop_worlds.cpp
+@@ -1006,6 +1006,10 @@ COOP_LOCAL(g_leaving_building, "apart: this copy split going out of a building a
+ 
+ // coop-floorsnap: the floor whose "go dungeon" ran last (selectMapNo * 256 + floor), -1000 none (CoopWorldsFloorStarted).
+ int g_floor_started_key = -1000;
++// Modded co-op 0.3.1.21: carried by the state set, so a copy merged onto a floor in play has the floor started as the host has
++// it (its own "go dungeon" never ran): it took the boss key's scene for the floor's opening and kept the partner shown, the host
++// hid it (OUT OF SYNC as Master Utan's scene began, the seed spent).
++COOP_SHARED(g_floor_started_key);
+ int g_floor_started_prev = -1; // coop-floorunlock: and its prev_floor then
+ 
+ // coop-localfix: this copy's floor has had a tick of play since it started (its opening scene over).
