@@ -377,6 +377,37 @@ def apply_hunks(text, hunks, label):
 
 # ---------------------------------------------------------------- manager
 
+
+def split_hd_loader(mods_dir, log=print):
+    """HD Textures up to 0.3.1 (the texture downloads) carry the big-texture engine change that is now the mod
+    HD Texture Loader: with both installed it would go in twice. Move the old copy aside (HD Textures/_old_loader)
+    and have HD Textures require the loader, as 0.4 does."""
+    hd, loader = os.path.join(mods_dir, 'HD Textures'), os.path.join(mods_dir, 'HD Texture Loader')
+    old = [os.path.join(hd, 'patches', 'hd_textures.patch'), os.path.join(hd, 'coop', 'hd_textures_coop.patch')]
+    if not os.path.isdir(loader) or not any(os.path.isfile(p) for p in old):
+        return
+    aside = os.path.join(hd, '_old_loader')
+    os.makedirs(aside, exist_ok=True)
+    for p in old:
+        if os.path.isfile(p):
+            shutil.move(p, os.path.join(aside, os.path.basename(p)))
+            try:
+                os.rmdir(os.path.dirname(p))
+            except OSError:
+                pass
+    mj = os.path.join(hd, 'mod.json')
+    try:
+        with open(mj, encoding='utf-8-sig') as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        meta = {'name': 'HD Textures'}
+    meta.pop('coop', None)
+    meta['requires'] = ['HD Texture Loader'] + [r for r in meta.get('requires', []) if r != 'HD Texture Loader']
+    with open(mj, 'w', encoding='utf-8') as f:
+        json.dump(meta, f, indent=2, ensure_ascii=False)
+    log('HD Textures: its old copy of the engine change moved to HD Textures\\_old_loader (HD Texture Loader has it now)')
+
+
 class Manager:
     def __init__(self, home, log=print):
         self.home = home                       # folder that holds dcmm.py
@@ -404,6 +435,7 @@ class Manager:
         self._locked = threading.local()  # source_lock's depth on this thread
         self._mark_seen()
         os.makedirs(self.settings['mods'], exist_ok=True)
+        split_hd_loader(self.settings['mods'], log)
 
     CODE_KEYS = ('touched', 'code_sig')  # the build's records: written only right after a reload (apply/restore/capture)
 
