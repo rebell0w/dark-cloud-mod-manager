@@ -70,7 +70,7 @@ def merge(base, top):
         for k, v in (top.get(key) or {}).items():
             if isinstance(v, dict):
                 out[key].setdefault(str(int(k)), {}).update(copy.deepcopy(v))
-    for key in ('rods', 'lures', 'prizes', 'ranks', 'mutations', 'odd_catches', 'races', 'contests', 'quests'):
+    for key in ('rods', 'lures', 'prizes', 'ranks', 'mutations', 'odd_catches', 'races', 'contests', 'quests', 'gear', 'boats', 'stages'):
         if isinstance(top.get(key), list) and (top[key] or key not in ('rods', 'ranks', 'races')):
             out[key] = copy.deepcopy(top[key])
     for bait, v in (top.get('foods') or {}).items():
@@ -357,7 +357,9 @@ def check(data):
             errors.append(f'{where}: there is no lure {p.get("lure")}')
         if p.get('rod', -1) >= len(rods):
             errors.append(f'{where}: there is no rod {p.get("rod")}')
-        if not (p.get('item', 0) > 0 or p.get('lure', -1) >= 0 or p.get('rod', -1) >= 0 or p.get('points', 0) > 0):
+        if p.get('gear', -1) >= len(data.get('gear', [])):
+            errors.append(f'{where}: there is no gear {p.get("gear")}')
+        if not (p.get('item', 0) > 0 or p.get('lure', -1) >= 0 or p.get('rod', -1) >= 0 or p.get('points', 0) > 0 or p.get('gear', -1) >= 0):
             warnings.append(f'{where}: gives nothing')
         given_lures.add(p.get('lure', -1))
     for i, lure in enumerate(lures):
@@ -908,8 +910,10 @@ def run_gui(mods_root=None):
                                 ('fish', 'Fish times, as id:times, ...', 'str')]),
             'prizes': ('Prizes', [('goal', 'Goal', GOALS), ('count', 'How many', 'int'), ('fish', 'Fish (goal "fish")', 'int'),
                                   ('item', 'Game item number (0 none)', 'int'), ('lure', 'Lure number (-1 none)', 'int'),
-                                  ('rod', 'Rod number (-1 none)', 'int'), ('points', 'Fishing points', 'int')]),
-            'ranks': ('Ranks', [('name', 'Name', 'str'), ('kinds', 'Kinds of fish caught', 'int')]),
+                                  ('rod', 'Rod number (-1 none)', 'int'), ('points', 'Fishing points', 'int'),
+                                  ('gear', 'Tackle box gear number (-1 none)', 'int')]),
+            'ranks': ('Ranks', [('name', 'Name', 'str'), ('kinds', 'Kinds of fish caught', 'int'), ('legends', 'Legends caught', 'int'),
+                                ('contests', 'Contests won', 'int'), ('points', 'Fishing points given', 'int')]),
             'mutations': ('Rare colourings', [('name', 'Name', 'str'), ('chance', 'Chance per fish (0.01 = 1%)', 'float'),
                                               ('tint', 'Tint: red, green, blue (0-255)', 'str'), ('points', 'Points times', 'float')]),
             'odd_catches': ('Odd catches (not fish)', [('name', 'Name', 'str'), ('chance', 'Chance per bite (0.01 = 1%)', 'float'),
@@ -1029,7 +1033,7 @@ def run_gui(mods_root=None):
             if not new and not sel:
                 return
             row = {} if new else rows[int(sel[0])]
-            blank = ({'goal': 'kinds', 'count': 1, 'fish': -1, 'item': 0, 'lure': -1, 'rod': -1, 'points': 0} if name == 'prizes'
+            blank = ({'goal': 'kinds', 'count': 1, 'fish': -1, 'item': 0, 'lure': -1, 'rod': -1, 'points': 0, 'gear': -1} if name == 'prizes'
                      else {'chance': 0.005, 'tint': [0, 0, 0], 'points': 2} if name == 'mutations'
                      else {'chance': 0.01, 'spot': -1, 'item': 0, 'points': 0, 'rumour': False} if name == 'odd_catches'
                      else {'level': 25, 'points': 100, 'item': 0, 'rivals': []} if name == 'races'
