@@ -31,7 +31,8 @@ STATS = ['boost', 'endurance', 'tenacity', 'stamina', 'battle']
 CONTEST_GOALS = ['biggest', 'length', 'points', 'rare']
 MAX_MUTATIONS, MAX_ODD, MAX_CLASSES, MAX_CONTESTS, MAX_TANK = 7, 32, 4, 8, 10
 OVERHAUL = 'Fishing Overhaul'
-TOWNS = ['Norune', 'Matataki', 'Queens', 'Muska Lacka', 'Yellow Drops']
+TOWNS = ['Norune', 'Matataki', 'Queens', 'Muska Lacka', 'Moon Factory']
+MAPS = {**dict(enumerate(TOWNS)), 23: 'Yellow Drops'}  # the maps a spot can be placed on (the game's own numbers)
 # The towns' villagers by name (the game's list); a request's giver named here is asked about in that town.
 VILLAGERS = {
     'Claude': (0, 1), 'Komacho': (0, 2), 'Macho': (0, 3), 'Hag': (0, 4), 'Pike': (0, 5), 'Paige': (0, 6), 'Carl': (0, 7),
@@ -272,12 +273,17 @@ def check(data):
         if isinstance(place, dict):
             nums = lambda key, n: isinstance(place.get(key), list) and len(place[key]) == n and \
                 all(isinstance(v, (int, float)) for v in place[key])
-            if not 0 <= place.get('town', -1) <= 4:
-                errors.append(f'{where}: place town must be 0-4 ({", ".join(TOWNS)})')
+            if not 0 <= place.get('town', -1) <= 99:
+                errors.append(f'{where}: place town must be a map number ({", ".join(f"{n} {name}" for n, name in MAPS.items())})')
             if place.get('river'):  # fished from any bank of the town's rivers: no angler or fish area of its own
                 joins = place.get('joins', [])
                 if not (isinstance(joins, list) and all(isinstance(j, int) and str(j) in data['spots'] for j in joins)):
                     errors.append(f'{where}: place joins must be a list of spot numbers (the pond spots its water runs into)')
+            elif 'shore' in place:  # fished from any bank of the town's own water, at this height
+                if isinstance(place['shore'], bool) or not isinstance(place['shore'], (int, float)):
+                    errors.append(f'{where}: place shore must be a number, the height of the water')
+                if not nums('fish_area', 4) or not (place['fish_area'][0] < place['fish_area'][2] and place['fish_area'][1] < place['fish_area'][3]):
+                    errors.append(f'{where}: a shore place needs fish_area, the whole water: [min x, min z, max x, max z]')
             else:
                 if not nums('angler', 4):
                     errors.append(f'{where}: place angler must be [x, y, z, facing] (the console\'s "fish spot" writes it)')
@@ -294,7 +300,7 @@ def check(data):
         elif place is not None:
             errors.append(f'{where}: "place" must be an object (or left out)')
         elif int(k) > 4:
-            warnings.append(f'{where}: no place, so nobody can fish there (spots 0-4 are the towns\' own boards)')
+            warnings.append(f'{where}: no place, so no town has it (only a dungeon can, for the mod\'s own 8-10)')
     for k, f in fish.items():
         if k not in swimming and k != '8':
             warnings.append(f'fish {k} ({f.get("name", "?")}) swims at no spot, so the guide does not list it')
@@ -752,7 +758,7 @@ def run_gui(mods_root=None):
             self.pv = {k: tk.StringVar() for k in ('town', 'angler', 'fish_area', 'water', 'radius')}
             ttk.Label(where, text='Place (spots 5-15, fished with Circle where the angler stands):').pack(side='left')
             ttk.Combobox(where, textvariable=self.pv['town'], state='readonly', width=13,
-                         values=['- none -'] + [f'{i} {n}' for i, n in enumerate(TOWNS)]).pack(side='left', padx=4)
+                         values=['- none -'] + [f'{i} {n}' for i, n in MAPS.items()]).pack(side='left', padx=4)
             for key, label, width in (('angler', 'Angler x, y, z, facing', 22), ('fish_area', 'Fish swim: min x, min z, max x, max z', 24),
                                       ('water', 'Water near, far', 8), ('radius', 'Radius', 4)):
                 ttk.Label(where, text=label).pack(side='left', padx=(8, 2))
@@ -798,7 +804,7 @@ def run_gui(mods_root=None):
                 self.sv[key].set(str(spot.get(key, '')))
             place = spot.get('place') if isinstance(spot.get('place'), dict) else {}
             town = place.get('town', -1)
-            self.pv['town'].set(f'{town} {TOWNS[town]}' if 0 <= town < len(TOWNS) else '- none -')
+            self.pv['town'].set(f'{town} {MAPS.get(town, "map")}' if town >= 0 else '- none -')
             nums = lambda v: ', '.join(f'{x:g}' for x in v) if isinstance(v, list) else ''
             self.pv['angler'].set(nums(place.get('angler')))
             self.pv['fish_area'].set(nums(place.get('fish_area')))
@@ -833,6 +839,8 @@ def run_gui(mods_root=None):
                     old = spot.get('place') if isinstance(spot.get('place'), dict) else {}
                     if old.get('river'):  # a river spot keeps its rivers and joins; only its town is edited here
                         spot['place'] = {'town': int(town.split()[0]), 'river': True, 'joins': old.get('joins', [])}
+                    elif 'shore' in old:
+                        spot['place'] = {'town': int(town.split()[0]), 'shore': old['shore'], 'fish_area': floats('fish_area', 4)}
                     else:
                         spot['place'] = {'town': int(town.split()[0]), 'angler': floats('angler', 4),
                                          'fish_area': floats('fish_area', 4), 'water': floats('water', 2, [-13, -45]),
