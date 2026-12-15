@@ -275,9 +275,9 @@ def check_mod(mgr, mod):
         elif low.endswith('.scn') and os.path.isfile(game) and os.path.getsize(p) != os.path.getsize(game):
             report(ERROR, f'data/{rel}: a room/town file must keep the game\'s size ({os.path.getsize(game)} bytes); '
                           'edit it with the World Editor or the in-game editor (F5)')
-    if upscaled and 'HD Textures' not in _names(meta, 'requires') and mod.id != 'HD Textures':
-        report(WARN, 'has pictures bigger than the game\'s: they need the HD Textures mod\'s loader - add '
-                     '"requires": ["HD Textures"] to mod.json')
+    if upscaled and 'HD Texture Loader' not in _names(meta, 'requires') and mod.id != 'HD Texture Loader':
+        report(WARN, 'has pictures bigger than the game\'s: they need the HD Texture Loader mod - add '
+                     '"requires": ["HD Texture Loader"] to mod.json')
     if any(os.path.isdir(os.path.join(folder, d)) for d in ('_off',)):
         report(INFO, 'has pictures turned off in _off (not used, not packed)')
     models = modelkit.in_mod(folder)
@@ -980,7 +980,7 @@ def _self_check():
         os.makedirs(os.path.join(mods, 'C'))
         ms = {m.id: m for m in mgr.mods()}
         ca = check_mod(mgr, ms['A'])
-        assert any(lv == WARN and 'HD Textures' in m for lv, m in ca), ca  # 4x: needs the HD loader
+        assert any(lv == WARN and 'HD Texture Loader' in m for lv, m in ca), ca  # 4x: needs the HD loader
         assert not any(lv == ERROR for lv, _ in ca), ca
         assert any(lv == ERROR and '100x32' in m for lv, m in check_mod(mgr, ms['B']))
         mgr.state['enabled'] = ['A', 'C', 'B']

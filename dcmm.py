@@ -360,8 +360,8 @@ class App:
             return
         self.log(f'{mod.name}: {rel.rsplit("/", 1)[1]} replaced at {scale}x the game\'s size, {len(wrote)} file(s) '
                  '(every smaller level and every copy). Used the next time you press Play.'
-                 + ('' if scale == 1 or 'HD Textures' in modkit._names(modkit.meta_of(mod), 'requires')
-                    else '  Bigger than the game\'s: the mod needs HD Textures on (Check Mod says how).'))
+                 + ('' if scale == 1 or 'HD Texture Loader' in modkit._names(modkit.meta_of(mod), 'requires')
+                    else '  Bigger than the game\'s: the mod needs HD Texture Loader on (Check Mod says how).'))
         self.tex_load()
 
     def tex_replace(self):

@@ -149,7 +149,7 @@ class ModelSwapPage:
         self.status.configure(
             text=('%d game model(s) swapped. ' % sum(len(v) for v in self.groups.values()) if self.groups else 'Nothing swapped. ')
             + ('Model Swap is on: press Play after a change to see it.' if on else
-               'Model Swap is OFF: turn it on in PC Port Mods (after HD Textures) to see the swaps.'),
+               'Model Swap is OFF: turn it on in PC Port Mods (after HD Texture Loader) to see the swaps.'),
             foreground='#555' if on else '#b35c00')
         self.fill()
 
