@@ -1,0 +1,32 @@
+diff --git a/port/src/app/gameloop.cpp b/port/src/app/gameloop.cpp
+index 66801fb..0134562 100644
+--- a/port/src/app/gameloop.cpp
++++ b/port/src/app/gameloop.cpp
+@@ -853,7 +853,10 @@ void GameApplyDebugStart(int mode_, int map, int floor) {
+ // pad 1's, as the host latched it, so the chord can enable debug mode after an ordinary boot.
+ void GameCheckDebugToggle() {
+     constexpr std::uint16_t shoulders = kInputL1 | kInputR1 | kInputL2 | kInputR2;
+-    std::uint16_t           buttons = InputGetPad(0).buttons;
++    // Modded co-op: the linked pad 1, as GameDebugStartRequested's. On a copy's own pad the chord turned debug mode on or off there
++    // alone, and at the next game over that copy's party got up while the other copy left the dungeon (OUT OF SYNC).
++    InputPadState           linked;
++    std::uint16_t           buttons = NetplayPad(0, linked) ? linked.buttons : InputGetPad(0).buttons;
+     bool                    held = (buttons & kInputR3) != 0;
+     bool                    pressed = held && !g_debug_r3_held;
+     g_debug_r3_held = held;
+diff --git a/port/src/coop/coop_combat.cpp b/port/src/coop/coop_combat.cpp
+index e329917..63133e7 100644
+--- a/port/src/coop/coop_combat.cpp
++++ b/port/src/coop/coop_combat.cpp
+@@ -5048,9 +5048,9 @@ void DownTestTick() {
+ 
+     // coop-gameover test hook (DC_COOP_TEST_GAMEOVER=1): debug mode off on every copy at press clock 1 (a test's --jump start turns it on, and
+     // with it on the game over gets the party up again: GAME_TASK_DEAD_GAMEOVER's PAL debug branch), so the game over leaves as a player's does.
+-    if (static const bool gameover = TestEnvOn("DC_COOP_TEST_GAMEOVER"); gameover && now == 1 && DebugMode != 0) {
++    if (static const bool gameover = TestEnvOn("DC_COOP_TEST_GAMEOVER"); gameover && now >= 1 && DebugMode != 0) { // (>=: =link's clock starts past 1)
+         DebugMode = 0;
+-        std::printf("coop-downmenu: test: debug mode off at press clock 1 (the game over leaves the floor)\n");
++        std::printf("coop-downmenu: test: debug mode off at press clock %ld (the game over leaves the floor)\n", now);
+     }
+     // (coop-gameover: P:T,P:T,... downs each player at its own clock)
+     for (const char *at = spec; at != nullptr && UserStatus != nullptr; at = std::strchr(at, ','), at = at != nullptr ? at + 1 : nullptr) {
