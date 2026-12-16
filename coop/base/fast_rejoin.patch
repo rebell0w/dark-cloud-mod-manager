@@ -1,0 +1,167 @@
+diff --git a/port/include/game/texture.hpp b/port/include/game/texture.hpp
+--- a/port/include/game/texture.hpp
++++ b/port/include/game/texture.hpp
+@@ -150,6 +150,7 @@
+     int palettes = 0;
+     int targets = 0;
+     int moved = 0;
++    int kept = 0; // Modded co-op: this copy's own pictures of the same load, not decoded again
+     int skipped = 0;
+ };
+ // Jep (co-op), coop-texslots: the texture table's slots named now, the most named at once since the last reset (reset: start again
+diff --git a/port/src/coop/netplay_stateset.cpp b/port/src/coop/netplay_stateset.cpp
+--- a/port/src/coop/netplay_stateset.cpp
++++ b/port/src/coop/netplay_stateset.cpp
+@@ -1853,14 +1853,15 @@
+     if (!NetplayMutated("stale_texture_keys")) {
+         // (coop-provenance: the rebuild decodes only pixels the state set carried, by its own rule: texture.cpp's carried;
+         // DC_NETPLAY_MUTATE=carried_near, the class check's fix-off, puts its old 1 GB guess back, said here)
++        const std::int64_t             rebuild_from = NowMs(); // Modded co-op
+         const PortTextureRebuildReport r = PortTextureRebuildAfterApply();
+ 
+         if (NetplayMutated("carried_near")) {
+             std::fprintf(stderr, "catchup: test: the texture rebuild took pixels within 1 GB of the manager as carried (carried_near)\n");
+         }
+ 
+-        std::fprintf(stderr, "catchup: textures re-keyed after the apply: %d images (%d palettes), %d placeholders, %d moved, %d skipped\n",
+-                     r.images, r.palettes, r.targets, r.moved, r.skipped);
++        std::fprintf(stderr, "catchup: textures re-keyed after the apply: %d images (%d palettes), %d placeholders, %d moved, %d skipped, %d kept, %lld ms\n",
++                     r.images, r.palettes, r.targets, r.moved, r.skipped, r.kept, (long long) (NowMs() - rebuild_from));
+         coop::lobbymodels::DropStateGhosts(); // coop-ingamelobby: the sender's in-game lobby's textures are not this copy's
+         // coop-joinatla (diagnostic, DC_COOP_TEXLOG=1): every texture slot the table holds now, and where its pixels are.
+         if (TestEnv("DC_COOP_TEXLOG") != nullptr) {
+diff --git a/port/src/game/texture.cpp b/port/src/game/texture.cpp
+--- a/port/src/game/texture.cpp
++++ b/port/src/game/texture.cpp
+@@ -263,6 +263,7 @@
+     int32_t  clut_bytes;  // the palette the load picked its variant by (0: none)
+     char     document[256];
+     u_char   clut[1024];
++    bool     operator==(const PortTextureSource &) const = default; // Modded co-op
+ };
+ PortTextureSource g_port_texture_source[kTextureCount];
+ 
+@@ -283,6 +284,7 @@
+     short    bpp;
+     u_int   *image[4]; // coop-texptr: this copy's own pointers before the apply
+     u_int   *clut;
++    PortTextureSource source; // Modded co-op: the load this copy made it by
+ };
+ SlotBefore g_slots_before[kTextureCount];
+ 
+@@ -1057,6 +1059,7 @@
+             before.image[level] = tex.image[level];
+         }
+         before.clut = tex.clut;
++        before.source = g_port_texture_source[i]; // Modded co-op
+     }
+ }
+ 
+@@ -1187,9 +1190,14 @@
+     }
+     // 1. Textures whose pixels are not the manager's (the title's and the menus' sheets, loaded at boot alike on both
+     //    copies): this copy's own entry of the same name, size and depth moves to the key the table holds now.
++    //    Modded co-op: so does a picture this copy already made by the same load and nothing drew into since. Each was read and decoded
++    //    again (about 120 HD ones, 2 to 4 s at every state set), and the joiner, that far behind, asked for another set.
++    //    DC_NETPLAY_MUTATE=textures_decoded_again (twin): every one again, as before.
++    static const bool all_again = NetplayMutated("textures_decoded_again");
+     for (int i = 0; i < kTextureCount; i++) {
+-        CTexture &tex = manager.textures[i];
+-        if (tex.name[0] == 0 || staged(tex) || (i == 0 && std::strcmp(tex.name, "work") == 0)) {
++        CTexture  &tex = manager.textures[i];
++        const bool by_load = staged(tex);
++        if (tex.name[0] == 0 || (by_load && (all_again || made(i) != kTextureMadeBaked)) || (i == 0 && std::strcmp(tex.name, "work") == 0)) {
+             continue;
+         }
+         // coop-provenance: a block texture left out for pixels the state set did not carry, said (the tests' line).
+@@ -1201,7 +1209,8 @@
+         for (int j = 0; j < kTextureCount && !moved[i]; j++) {
+             const SlotBefore &before = g_slots_before[j];
+             if (before.tbp != 0 && std::strncmp(before.name, tex.name, sizeof before.name) == 0 && before.width == tex.width &&
+-                before.height == tex.height && before.bpp == tex.bpp && PortKeyLive(before.tbp)) {
++                before.height == tex.height && before.bpp == tex.bpp && PortKeyLive(before.tbp) &&
++                (!by_load || (before.source == g_port_texture_source[i] && PortKeyAsLoaded(before.tbp, tex.name)))) {
+                 // coop-pt1108f: DC_NETPLAY_MUTATE=rekey_in_order (twin): one at a time, as before: a move evicts a sheet still to move.
+                 if (std::getenv("DC_COOP_TEXLOG") != nullptr) { // (diagnostic: each boot sheet's move)
+                     std::fprintf(stderr, "texlog: move \"%s\" slot %d: key %u to %u, palette %u to %u\n", tex.name, i, before.tbp, (unsigned) tex0.TBP0, before.cbp, (unsigned) tex0.CBP);
+@@ -1214,7 +1223,7 @@
+                     moved[i] = true;
+                     moved_from[i] = j;
+                     g_slots_before[j].name[0] = 0; // taken: nothing of it to release below
+-                    report.moved++;
++                    (by_load ? report.kept : report.moved)++;
+                 }
+             }
+         }
+diff --git a/port/src/render/texture_registry.cpp b/port/src/render/texture_registry.cpp
+--- a/port/src/render/texture_registry.cpp
++++ b/port/src/render/texture_registry.cpp
+@@ -32,6 +32,7 @@
+ #include <string>
+ #include <string_view>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <utility>
+ #include <vector>
+ 
+@@ -62,6 +63,7 @@
+ constexpr unsigned kPsmT4HH = 44;
+ 
+ std::unordered_map<std::string, std::vector<std::uint8_t>> texture_cluts;
++std::unordered_set<std::string>                            texture_variants; // Modded co-op: names loaded from a picture with palette variants
+ 
+ using BakedLoadClock = std::chrono::steady_clock;
+ 
+@@ -181,6 +183,7 @@
+     bool                                       four_bit = false;
+     std::unique_ptr<std::array<uint32_t, 256>> shadow;
+     std::uint64_t                              stamp = 0; // Jep (co-op), coop-swapbtn: this entry's own (PortKeyStamp)
++    bool                                       changed = false; // Modded co-op: drawn into since it was made (PortKeyAsLoaded)
+ };
+ 
+ struct Registry {
+@@ -665,6 +668,9 @@
+         return false;
+     }
+     const Json *levels = &picture["levels"];
++    if (picture.contains("variants")) { // Modded co-op
++        texture_variants.emplace(name);
++    }
+     if (picture.contains("variants") && picture["variants"].is_array() && clut != nullptr && clut_bytes != 0) {
+         const Json *selected = nullptr;
+         std::string selected_name;
+@@ -1036,6 +1042,11 @@
+     return Live(key) != nullptr;
+ }
+ 
++bool PortKeyAsLoaded(unsigned key, std::string_view name) {
++    const Entry *entry = Live(key);
++    return entry != nullptr && entry->kind == EntryKind::Image && entry->owns_texture && !entry->changed && !texture_variants.contains(std::string(name));
++}
++
+ // Jep (co-op), coop-floorjoin2: the rebuild's primitives (texture_registry.hpp).
+ namespace {
+ 
+@@ -1340,6 +1351,9 @@
+                    dst_tbp);
+         return false;
+     }
++    if (Entry *drawn = Live(dst_tbp); drawn != nullptr) {
++        drawn->changed = true; // Modded co-op
++    }
+     return gfx::CopyTexture(src.texture, gfx::Rect{.x = x, .y = y, .w = width, .h = height}, dst.texture, dst_x, dst_y);
+ }
+ 
+diff --git a/port/src/render/texture_registry.hpp b/port/src/render/texture_registry.hpp
+--- a/port/src/render/texture_registry.hpp
++++ b/port/src/render/texture_registry.hpp
+@@ -186,6 +186,9 @@
+ void PortReleaseKey(unsigned key);
+ void PortReleaseOwner(PortTextureOwner owner);
+ bool PortKeyLive(unsigned key);
++// Modded co-op: whether the image at key, the texture name's, is still what its baked document gives on every load
++// (PortTextureRebuildAfterApply keeps it): nothing drew into it, and no other texture's palette picks its levels.
++bool PortKeyAsLoaded(unsigned key, std::string_view name);
+ 
+ // Jep (co-op), coop-floorjoin2 (the host snapshot's "texture keys after an apply"): the
+ // registry re-keyed to the game's texture table after another copy's memory snapshot was put back on this one
