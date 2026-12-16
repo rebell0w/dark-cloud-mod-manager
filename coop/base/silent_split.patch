@@ -1,0 +1,168 @@
+diff --git a/port/src/coop/coop_worlds.cpp b/port/src/coop/coop_worlds.cpp
+index ed2f405..a517aa8 100644
+--- a/port/src/coop/coop_worlds.cpp
++++ b/port/src/coop/coop_worlds.cpp
+@@ -2315,6 +2315,13 @@ bool StarStayedNow() {
+ 
+ 
+ void SplitTo(const Zone &to, int next_map, bool stays, int leaver) {
++    // Modded co-op test hook (DC_WORLDS_TEST_SPLIT_UNSEEN=1, the host): this copy does not make the joiner's first split, as a copy that parted from
++    // the other's just before it.
++    if (COOP_LOCAL_FN(test) static bool missed = false; !missed && leaver == 2 && MyRole() == LinkRole::Host && TestEnvOn("DC_WORLDS_TEST_SPLIT_UNSEEN")) {
++        missed = true;
++        Log("test: this copy misses player 2's split");
++        return;
++    }
+     g_town_starter = 1; // (answered: CoopWorldsTakeExit)
+     char where[96];
+     char line[200];
+@@ -8081,6 +8088,25 @@ static void CheckInHeard(const char *what) {
+     g_state.probes_sent = 0;
+ }
+ 
++// Modded co-op: apart though both are in one place, or the other's link is heard and nothing comes of it: said on the screen after 10 s, and every
++// 30 s while it lasts, so nobody plays on for half an hour in a game of their own without knowing.
++static void ApartNoticeTick(std::chrono::steady_clock::time_point now) {
++    COOP_LOCAL_FN(log) static std::chrono::steady_clock::time_point due{};
++    const JoinerRow &row = OtherRow();
++    const Zone       here = Here();
++    const bool       menu = here.mode == GAME_MODE_DUNGEON && here.floor < 0; // (a dungeon's floor menu: each picks apart, and a floor brings them together)
++    const bool       waits = NetplayCatchUnderWay() || NetplayPeerLinking() || (!menu && row.peer_heard && HeardWithin(row, 5) && row.peer == here && !g_state.leaving);
++
++    if (!waits) {
++        due = {};
++    } else if (due == std::chrono::steady_clock::time_point{}) {
++        due = now + std::chrono::seconds(10);
++    } else if (now >= due) {
++        due = now + std::chrono::seconds(30);
++        NetplayShowNotice(("Not together yet: " + NetplayShownName(coop::PlayerFromWire(WorldsPeer())) + " is still in a separate game. Wait here to link up").c_str());
++    }
++}
++
+ static void QuietWatchTick(std::chrono::steady_clock::time_point now) {
+     if (g_state.quit_held_player != 0 && g_state.apart && !NetplayLinkUp()) {
+         const int player = g_state.quit_held_player;
+@@ -8871,9 +8897,15 @@ void CoopWorldsTick(bool up, std::int64_t tick) {
+     const bool host_closed = JoinerSide() && NetplayPeerClosed() && !Mutated("close_keeps_hosts_player");
+ 
+     if (was_up && was_linked && !up && !NetplayLinkUp() && !g_state.apart && MyRole() != LinkRole::None &&
+-        (host_closed || (!g_state.merge_pending && !NetplayPeerQuit())) && (mode == GAME_MODE_EDIT || mode == GAME_MODE_DUNGEON) &&
++        (host_closed || (!g_state.merge_pending && !NetplayPeerQuit()) || NetplayPeerSplitOff()) && (mode == GAME_MODE_EDIT || mode == GAME_MODE_DUNGEON) &&
+         !Mutated("no_drop_apart")) {
+         DropApart();
++        // Modded co-op: the other went apart by a split this copy never made. Not marked apart, the host told nobody where it was and linked again
++        // alone, again and again, while the other waited to hear of it: two separate games, neither player told.
++        if (NetplayPeerSplitOff()) {
++            g_state.dropped = false; // (its game plays on: no new copy of it to wait for)
++            Log("the other copy split off and this one had not: apart too");
++        }
+     }
+     // coop-seattwo: a joiner whose join was given up before its first tick together (the pair it joined parted): apart too, so player 1's copy hears
+     // where it is and links with it there; it was told nothing and said nothing, alone for good. The arriver: nothing here is its own yet.
+@@ -9218,6 +9250,7 @@ void CoopWorldsTick(bool up, std::int64_t tick) {
+         g_state.presence_due = now + std::chrono::milliseconds(500);
+     }
+     SendSceneView(); // coop-cutsceneview
++    ApartNoticeTick(now);
+     QuietWatchTick(now);
+     ApartStallTest();
+ 
+@@ -11559,6 +11592,16 @@ static bool BecomeMember(int chara, const char *why, coop::MemberWhy member_why
+     return became;
+ }
+ 
++// Modded co-op: on a floor the replay's game player is player 1's character, alone (this copy's own comes in only at the lockstep): this copy's player
++// takes its own member there at the next tick of play, as it does on any floor it comes to apart.
++void CoopWorldsReplayDropped() {
++    if (On() && g_state.apart && mode == GAME_MODE_DUNGEON && JoinerSide()) {
++        g_become_due = true;
++        g_state.become_stood = false;
++        Log("the link went down in the replay: this copy's player takes its own member where it stands");
++    }
++}
++
+ // coop-016 (option A, Jep 11-16: her menu stays open across a split she stays behind in; the stayer's role change waits for her
+ // own close, so neither rule breaks: never close her menu, nobody waits). Her copy staying while her own local menu is open
+ // (an item scene's START NOW or a gate's LEAVE NOW taken while she was in it): the menu goes on (its engine, its view of her
+diff --git a/port/src/coop/coop_worlds.hpp b/port/src/coop/coop_worlds.hpp
+index bae7a8f..8b494bf 100644
+--- a/port/src/coop/coop_worlds.hpp
++++ b/port/src/coop/coop_worlds.hpp
+@@ -625,6 +625,7 @@ void CoopWorldsSessionEnded();
+ // ending (the session over; each copy to its own ending save screen, as the linked Leave's kLeaveEnding).
+ void CoopWorldsSayLeft(int ended, int how, int wait_ms);
+ void CoopWorldsPeerGone();
++void CoopWorldsReplayDropped(); // Modded co-op: the link went down in the middle of this copy's replay of the other's game
+ void CoopWorldsKeepaliveApart();
+ void CoopWorldsJobLeftovers(char *out, std::size_t size);
+ 
+diff --git a/port/src/coop/netplay.cpp b/port/src/coop/netplay.cpp
+index 7a9279a..b28220c 100644
+--- a/port/src/coop/netplay.cpp
++++ b/port/src/coop/netplay.cpp
+@@ -5344,6 +5344,10 @@ bool NetplayPeerQuit() {
+     return LinkPeer().peer_left;
+ }
+ 
++bool NetplayPeerSplitOff() {
++    return LinkPeer().peer_left && LinkPeer().peer_apart_at >= 0 && !NetplayMutated("split_off_as_quit"); // (twin: read as its game closing, as before)
++}
++
+ bool NetplayPeerClosed() {
+     return LinkPeer().peer_left && !LinkPeer().peer_ended && !LinkPeer().peer_ending;
+ }
+diff --git a/port/src/coop/netplay.hpp b/port/src/coop/netplay.hpp
+index a5f3763..62abb72 100644
+--- a/port/src/coop/netplay.hpp
++++ b/port/src/coop/netplay.hpp
+@@ -433,6 +433,8 @@ void NetplayGoApart(const char *why, int mover = 0);
+ // coop-apartsync: the other copy said it was quitting (its Leave), since the link last began: a link that went down without
+ // it is a drop (the network, or the other copy stopped answering), not a player leaving.
+ bool NetplayPeerQuit();
++// Modded co-op: that Leave was a split's (its player went to another place, its game plays on), not its game closing.
++bool NetplayPeerSplitOff();
+ // coop-walkinred: so, and the session goes on here: its game closed, not the host's Quit Game or ending (those take this copy to its
+ // title or its own ending save screen).
+ bool NetplayPeerClosed();
+diff --git a/port/src/coop/netplay_catchup.cpp b/port/src/coop/netplay_catchup.cpp
+index b9a9d87..787d0ab 100644
+--- a/port/src/coop/netplay_catchup.cpp
++++ b/port/src/coop/netplay_catchup.cpp
+@@ -1480,7 +1480,8 @@ bool CatchHostTick() {
+     // plays on where it is. The other was taken along out of the house it had just come into. DC_NETPLAY_MUTATE=merge_follows_source (twin)
+     // (by the place it was in as the link began, not the checkpoint's: a floor come to in its walk-in has the floor before's end for a checkpoint,
+     // so every merge there was off at once, again and again)
+-    if (!g_catch.star_join && CoopWorldsApart() && LinkPeer().peer_hello.start_mode != kJoinAsks && g_snap.on && !g_snap.pads_begun && g_catch.place != -1 &&
++    // (Modded co-op: a fresh set asked for after the pads began too, take_due: gone on to a floor menu, where none can be taken, the merge never ended)
++    if (!g_catch.star_join && CoopWorldsApart() && LinkPeer().peer_hello.start_mode != kJoinAsks && g_snap.on && (!g_snap.pads_begun || (g_snap.take_due && !NetplayMutated("fresh_set_waits_away"))) && g_catch.place != -1 &&
+         CoopWorldsPlaceWord() != g_catch.place && !NetplayMutated("merge_follows_source")) {
+         LinkPeer().last_peer_session = 0; // (its next link is taken, as after any catch-up given up)
+         CloseGroupOver("this copy left the place they were to meet in");
+diff --git a/port/src/coop/netplay_link.cpp b/port/src/coop/netplay_link.cpp
+index bc49acc..0bb4463 100644
+--- a/port/src/coop/netplay_link.cpp
++++ b/port/src/coop/netplay_link.cpp
+@@ -27,7 +27,8 @@ void CloseGroupOver(const char *why) {
+ 
+ void Close(const char *why) {
+     // (coop-zonegroups: the other's word that its player went on to another place mid-merge: both play on apart, as a group's end)
+-    const bool went_on = LinkPeer().peer_gave_up && LinkPeer().peer_went_on;
++    // Modded co-op: or its Leave names a split this copy never made (the copies parted just before it): apart too, not "has left".
++    const bool went_on = (LinkPeer().peer_gave_up && LinkPeer().peer_went_on) || (NetplayPeerSplitOff() && !g_catch.active && std::strncmp(why, "went apart", 10) != 0);
+     const bool group_over = g_closing_group_over || went_on; // coop-pt4-p2drop
+     const bool apart = group_over || std::strncmp(why, "went apart", 10) == 0;
+ 
+@@ -103,6 +104,13 @@ void Close(const char *why) {
+     }
+     coop::state::TestPokeRaw(-2); // (tests: DC_COOP_TEST_REGISTRY_POKE=<name>@down)
+     CommandsEnd(true); // coop-cmdqueue
++    // Modded co-op: the link down in the middle of this copy's replay of the other's game: the replay ends with it. Kept, the game went on taking its
++    // pad from the replay, which had no more of them: this player's controller did nothing from here on.
++    if (g_catch.active && g_solo.replay && !NetplayMutated("dead_replay_kept")) {
++        g_solo = Solo{};
++        std::fprintf(stderr, "catchup: the link went down in this copy's replay: its own controller plays again\n");
++        CoopWorldsReplayDropped();
++    }
+     g_link.up = false;
+     g_keepalive_on = false;
+     g_link.listening = true;
