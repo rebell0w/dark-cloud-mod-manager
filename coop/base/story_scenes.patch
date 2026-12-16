@@ -1,0 +1,213 @@
+diff -ru a/port/src/coop/coop_combat.cpp b/port/src/coop/coop_combat.cpp
+--- a/port/src/coop/coop_combat.cpp	2026-12-16 15:44:07.648654800 -0600
++++ b/port/src/coop/coop_combat.cpp	2026-12-16 15:44:07.664687400 -0600
+@@ -2080,9 +2080,28 @@
+ CDungeonEventData *SearchDataSlotPosAny(float *pos) {
+     CDungeonEventData *found = NowEventMan->SearchDataSlotPos(pos);
+ 
+-    if (found != nullptr || !MemberSpotsAny(-2) || NowColData == nullptr) {
++    if (found != nullptr || NowColData == nullptr) {
+         return found;
+     }
++    // story_scenes: Goro's doors open to any swing of his hammer (GoroKey_Play tags the plain one basic_damage(0, 2)), so to a co-op body's
++    // too. Its blow is one ball at chest height, not the hammer's head coming down on the switch: it counts where the ball touches the
++    // switch. DC_COOP_MUTATE=body_blow_no_switch (twin): no plain swing of players 2-6 opened them, as before.
++    for (CDungeonEventData &data : NowEventMan->event) {
++        if (data.CheckSwitch() == 0 || data.event->chara_no == -1 || data.event->key_id != -1 || Mutated("body_blow_no_switch")) {
++            continue;
++        }
++        for (int i = 0; i < (int) std::size(NowColData->active); i++) {
++            if (NowColData->active[i] != 0 && NowColData->hit[i].owner == kBodyMeleeOwner + data.event->chara_no &&
++                DistVector(NowColData->hit[i].pos, data.pos) <= data.event->radius + NowColData->hit[i].radius) {
++                std::fprintf(stderr, "coop: member %d's switch %s (script %d) opens to their own plain swing at link tick %lld\n", data.event->chara_no,
++                             data.event->name, data.event->script_no, NetplayLinkTick());
++                return &data;
++            }
++        }
++    }
++    if (!MemberSpotsAny(-2)) {
++        return nullptr;
++    }
+     for (CDungeonEventData &data : NowEventMan->event) {
+         if (data.CheckSwitch() == 0 || data.event->chara_no == -1) {
+             continue;
+diff -ru a/port/src/coop/coop_interact.cpp b/port/src/coop/coop_interact.cpp
+--- a/port/src/coop/coop_interact.cpp	2026-12-16 15:44:09.697914200 -0600
++++ b/port/src/coop/coop_interact.cpp	2026-12-16 15:44:09.715508000 -0600
+@@ -3106,9 +3106,12 @@
+     if (state != nullptr && CharaSpotStart(InteractPlayer(), state, CurBody().loaded_chara)) {
+         return true;
+     }
++    // story_scenes: a switch's own member who has read its hint: Cross is their swing, as retail's, which opens it. The two questions below
++    // took every Cross there and asked player 1 to swap. DC_COOP_MUTATE=spot_ask_again (twin): asked, as before.
++    const bool hint_read = state != nullptr && state->event->chara_no != -1 && state->chara_done == CurBody().loaded_chara && !Mutated("spot_ask_again");
+ 
+     if (state != nullptr && state->event->name[0] == 'c' && state->event->name[1] == 'h' && state->event->name[2] == 'r' &&
+-        state->event->name[3] >= '0' && state->event->name[3] <= '5' && state->event->name[4] == '_' && !Mutated("allyspot")) {
++        state->event->name[3] >= '0' && state->event->name[3] <= '5' && state->event->name[4] == '_' && !Mutated("allyspot") && !hint_read) {
+         int member = state->event->name[3] - '0';
+ 
+         if (member == CurBody().loaded_chara && member != UserStatus->cur_chara && MemberAvailable(UserStatus, member)) {
+@@ -3121,7 +3124,7 @@
+     // coop-party: a member's event (chara_no set: the help only that member gives, its script run with
+     // the player as the actor) for the partner's own member: as at an ally spot, the player is asked to
+     // swap instead, and uses it as that member. DC_COOP_MUTATE=memberdoor runs it as before (twin).
+-    if (state != nullptr && state->event->chara_no >= 0 && state->event->chara_no < 6 && !Mutated("memberdoor")) {
++    if (state != nullptr && state->event->chara_no >= 0 && state->event->chara_no < 6 && !Mutated("memberdoor") && !hint_read) {
+         int member = state->event->chara_no;
+ 
+         if (member == CurBody().loaded_chara && member != UserStatus->cur_chara && MemberAvailable(UserStatus, member)) {
+@@ -4188,6 +4191,21 @@
+     return -1;
+ }
+ 
++// story_scenes: a back-half door whose unlock plays a scene (a character's motion, _SET_MOTION_OBJHDL: the Shipwreck's fish, the Gallery of
++// Time's carpet). Run beside the game it stopped at the scene's first step and the door stayed locked; it is the game's one shared scene
++// instead (StartWithAnswer). DC_COOP_MUTATE=ura_scene_beside (twin): beside the game, as before.
++bool UraSceneUnlock(int script_no) {
++    const char     *code = nullptr;
++    const vmcode_t *pc = Mutated("ura_scene_beside") ? nullptr : ScriptStart(script_no, &code);
++
++    for (int n = 0; pc != nullptr && n < 1000 && pc->op > 0 && pc->op <= RS_OP_COS; n++, pc++) {
++        if (pc->op == RS_OP_PUSH_CONST && pc->arg1 == 1 && pc->arg2 == 1063) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ // The key a gate's lock takes: the one its script's window asks for, else (a script that names none) the floor's gate key.
+ // DC_COOP_MUTATE=gatekeyno (twin): the floor's gate key always, as before.
+ int LockKey(const CDungeonEvent *event) {
+@@ -4682,11 +4700,16 @@
+ }
+ 
+ // _GET_OBJHDL_POS / _ROT (world, the run's handles): retail's own.
++// story_scenes: the back-half doors of the Shipwreck, Gallery of Time and Demon Shaft ask where their door stands before the question: both
++// were refused, so a Cross there did nothing for any player while together. DC_COOP_MUTATE=ura_objpos_off (twin): refused, as before.
++bool UraRun() {
++    return g_who >= 1 && g_who <= kMaxPlayers && g_doors[g_who - 1].ura && !Mutated("ura_objpos_off");
++}
+ int SpotExtObjPos(RS_STACKDATA *stack, int count) {
+-    return SpotRun() ? EdEventScript.ext_func_table[1034](stack, count) : DoorExtRefused(stack, count);
++    return SpotRun() || UraRun() ? EdEventScript.ext_func_table[1034](stack, count) : DoorExtRefused(stack, count);
+ }
+ int SpotExtObjRot(RS_STACKDATA *stack, int count) {
+-    return SpotRun() ? EdEventScript.ext_func_table[1035](stack, count) : DoorExtRefused(stack, count);
++    return SpotRun() || UraRun() ? EdEventScript.ext_func_table[1035](stack, count) : DoorExtRefused(stack, count);
+ }
+ 
+ // The jump's cutscene set-up and its end, stepped as nothing (pointer answers 0: _LOAD_SYNC's loop ends at once).
+@@ -5234,6 +5257,7 @@
+     if (prog == nullptr || NowEventMan == nullptr || NowEventMan->event[slot].event == nullptr) {
+         return false;
+     }
++    const bool scene = UraSceneUnlock(NowEventMan->event[slot].event->script_no); // story_scenes: its scene's steps as nothing
+     for (int i = 0; i < kDoorExts; i++) {
+         exts_used[i] = i == 807 || i == kExtSysMesInit || i == kExtMesMake || i == kExtMesCursor || DoorQuietExt(i) || RefusalExt(i) ? &DoorExtQuiet
+                        : (i == kExtPadOn || i == kExtApad) && DoorExt(i)                                                        ? &DoorExtRest
+@@ -5241,6 +5265,7 @@
+                        : i == kExtMesComplete && DoorExt(i)                                                                     ? &DoorExtMesComplete
+                        : (i == kExtMesWait || i == kExtMesClosed) && DoorExt(i)                                                 ? &DoorExtMesWait
+                        : i < exts && DoorExt(i)                                                                                 ? EdEventScript.ext_func_table[i]
++                       : scene                                                                                                  ? &DoorExtRest
+                                                                                                                                 : &DoorExtRefused;
+     }
+     quiet = DoorRun{};
+@@ -5730,6 +5755,15 @@
+     int &applied_build = g_ura_applied_build;
+ 
+     COOP_TEST_JOB_RESET(applied_build, -1, "job_gate_kept");
++    // story_scenes: an unlock that was a scene (UraSceneUnlock) ends with its door wanting no item any more: recorded as the others are.
++    if (UraSlotIn(dungeon, floor) && g_ura_open.script[dungeon][floor] == 0 && CoopPlainPlay() && g_ura_open.word_due == 0) {
++        for (const CDungeonEventData &data : DngEventMan.event) {
++            if (data.event != nullptr && data.enabled && data.hold == 0 && std::strncmp(data.event->name, "ura", 3) == 0 && UraSceneUnlock(data.event->script_no)) {
++                UraUnlocked(data.event->script_no, ScriptWantedItem(data.event->script_no));
++                break;
++            }
++        }
++    }
+     if (!UraSlotIn(dungeon, floor) || g_ura_open.script[dungeon][floor] == 0 || applied_build == NetplayFloorBuilds() || !CoopPlainPlay() ||
+         g_ura_open.word_due != 0) {
+         return; // (coop-oilvisit: word_due: whether its visit goes on is said first, UraVisitEnds)
+@@ -6672,7 +6706,7 @@
+         SndSePlay(MENU_SOUND_REFUSE, -1, 0);
+     } else if (!Cur().gate) {
+         // coop-choosing: a back-half door's item (its unlock) beside the game too, as a door's (its script's item path is a door's).
+-        const bool ura = std::strncmp(Cur().event->name, "ura", 3) == 0 && !Mutated("ura_task");
++        const bool ura = std::strncmp(Cur().event->name, "ura", 3) == 0 && !Mutated("ura_task") && !UraSceneUnlock(Cur().event->script_no);
+ 
+         if (!(DoorScript(Cur().event->script_no) || ura ? StartDoorBeside(entry) : StartWithAnswer(entry))) { // coop-keydoor
+             SndSePlay(MENU_SOUND_REFUSE, -1, 0);
+diff -ru a/port/src/coop/coop_town.cpp b/port/src/coop/coop_town.cpp
+--- a/port/src/coop/coop_town.cpp	2026-12-16 15:44:14.078832900 -0600
++++ b/port/src/coop/coop_town.cpp	2026-12-16 15:44:14.096851300 -0600
+@@ -14147,7 +14147,12 @@
+ }
+ 
+ // coop-toanfix: the room's event whose player is the game's (not a walker's own), or null.
++// Outdoors too for a copy that plays the scene alone: its player stood at Toan's place in their own pose (Xiao on the open sea, the
++// submarine gone down with the hatch Toan's motion climbs into). Twin: town_scene_pose_off.
+ static const ED_EVENT_INFO *GameRoomEvent() {
++    if (EdInteriorFlag == 0 && ::GameMode == ED_MODE_EVENT && CoopWorldsPairApart() && !Mutated("town_scene_pose_off")) {
++        return &EdEventInfo;
++    }
+     return EdInteriorFlag != 0 && g_indoor.mode == 4 && !CoopTownHerRoomEventOn() ? &EdEventInfo : nullptr;
+ }
+ 
+diff -ru a/port/src/coop/coop_worlds.cpp b/port/src/coop/coop_worlds.cpp
+--- a/port/src/coop/coop_worlds.cpp	2026-12-16 15:44:14.957659800 -0600
++++ b/port/src/coop/coop_worlds.cpp	2026-12-16 15:44:14.976786100 -0600
+@@ -2201,6 +2201,11 @@
+     std::int32_t     delta[5];
+ 
+     stand.arriver = g_state.stayer ? 2 : 1;
++    // Its copy is in a scene (surfacing in the submarine alone) and the place it said is the scene's, with no ground under it (0 0 0, inside
++    // the submarine's hull): it is put beside Toan at the first walk instead. Twin: scene_stand_own.
++    if (float ground = 0.0f; OtherRow().peer_scene && !CoopTownGroundUnder(stand.pos, &ground) && !Mutated("scene_stand_own")) {
++        stand.arriver = coop::kSpawnAfterEvent;
++    }
+     coop::SpawnPack(stand, kWhatStand, delta);
+     // R3 S11 town (Jep 11-29): the stand is the merging peer's (players 2-6: the peer's row it came from), carried in the recording's
+     // top bits. It was player 2's whoever merged: with player 3 merging into the host's room, player 3's body loaded as its own (R3 S11
+@@ -18609,6 +18614,11 @@
+     if (TestEnvInt("DC_WORLDS_TEST_ROOM_EVENT", 0) > 0 || ArrivalStoryUnset(program, event_no, flags, &sets)) {
+         return true;
+     }
++    // story_scenes: or an arrival that drives the camera and writes no flag of its own (Queens' submarine house, s1001's 300), as a town's
++    // event is read (CoopWorldsStorySceneShown). DC_WORLDS_MUTATE=scene_camera_off (twin): its writes alone, as before.
++    if (SceneCameraCalls(program, event_no) != 0 && !Mutated("scene_camera_off")) {
++        return true;
++    }
+     // coop-pt1109e (Jep's 11-09 playtest, 1l: both cameras wrong and her body in a finished house's scene): such a scene sets no game flag, only its part's completion event
+     // (_SSET_CMP_EVENT; the door gate's table learned this in coop-pt1109c). Read as no story, it was no scene: her copy drew her own camera, still, through it, and his and her
+     // copy drew her body standing in it. DC_WORLDS_MUTATE=scene_part_not_story (twin): game flags alone.
+diff -ru a/port/src/coop/netplay_catchup.cpp b/port/src/coop/netplay_catchup.cpp
+--- a/port/src/coop/netplay_catchup.cpp	2026-12-16 15:44:16.075511100 -0600
++++ b/port/src/coop/netplay_catchup.cpp	2026-12-16 15:44:16.098871300 -0600
+@@ -5,6 +5,10 @@
+ #include "coop/coop_duntest.hpp" // coop-duntestonce
+ #include "coop/coop_items.hpp"   // coop-arrivaldesync: ItemsJoinTake
+ 
++namespace dc::game {
++int EdInSceneEvent(); // edit_in.cpp (story_scenes)
++}
++using dc::game::EdInSceneEvent;
+ namespace netplay_internal {
+ 
+ bool Catchup() {
+@@ -305,8 +309,12 @@
+         return floor >= 0 && UserStatus != nullptr && UserStatus->cur_floor == floor && (BtEventMode == 0 || knocked_out || arriving);
+     }
+     if (mode == GAME_MODE_EDIT) {
+-        return building > 0 ? EdInteriorFlag != 0 && CoopWorldsInteriorId(EdInteriorName) == building && CoopTownIndoorWalks()
+-                            : EdInteriorFlag == 0 && ::GameMode == ED_MODE_WALK;
++        // story_scenes: a story scene of its own counts too. Its text waited for presses behind the join's black screen, so it never
++        // walked and the screen stayed black until the host was done. DC_NETPLAY_MUTATE=scene_lands_off (twin): walking only, as before.
++        const bool scene = CoopWorldsTownSceneHere() && (EdInteriorFlag == 0 || EdInSceneEvent() > 0) && !NetplayMutated("scene_lands_off");
++
++        return building > 0 ? EdInteriorFlag != 0 && CoopWorldsInteriorId(EdInteriorName) == building && (CoopTownIndoorWalks() || scene)
++                            : EdInteriorFlag == 0 && (::GameMode == ED_MODE_WALK || scene);
+     }
+     return false;
+ }
