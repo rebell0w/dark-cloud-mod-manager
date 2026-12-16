@@ -1,0 +1,50 @@
+diff --git a/port/src/coop/coop_eventslots.cpp b/port/src/coop/coop_eventslots.cpp
+--- a/port/src/coop/coop_eventslots.cpp
++++ b/port/src/coop/coop_eventslots.cpp
+@@ -1481,6 +1481,24 @@
+     return from;
+ }
+ 
++// Modded co-op: past the fishing data that lies in buffer, in quads from its base; 0 when none does. A fisher carried from apart by a merge
++// (CoopFishingWalkIn) keeps theirs where retail's fishing put it: at the start of the town's villager buffer, where the next period's villagers
++// load (the crash of 12-16: both copies, in the fisher's step, as the time of day changed). A fisher who began together has theirs in their arena.
++int PastFishers(const CDataAlloc2<1> &buffer) {
++    int from = 0;
++
++    for (int k = 0; k < coop::kMaxPlayers; k++) {
++        const CDataAlloc2<1> &theirs = g_buffers[k].villager;
++
++        if (!g_buffers[k].valid || !(g_fishing[k].on || g_parked[k].on) || theirs.base == nullptr || buffer.base == nullptr ||
++            theirs.base < buffer.base || theirs.base >= buffer.base + static_cast<std::ptrdiff_t>(buffer.limit) * 16 || Mutated("villagers_over_fisher")) {
++            continue;
++        }
++        from = std::max(from, static_cast<int>((theirs.base - buffer.base) / 16) + theirs.limit);
++    }
++    return std::min(from, buffer.limit);
++}
++
+ // The world slot's step (every copy, every town tick outdoors together, from the tick's start).
+ void WorldStep() {
+     int            result = 0;
+@@ -1659,9 +1677,9 @@
+         for (int i = 0; i < 10; i++) {
+             all[i] = i != g_late_index;
+         }
+-        return PastSpans(TownVillagerBuffer(), all);
+-    }
+-    return g_world_in ? PastSpans(EdVillagerBuffer, g_world.kept) : 0;
++        return std::max(PastSpans(TownVillagerBuffer(), all), PastFishers(TownVillagerBuffer()));
++    }
++    return std::max(g_world_in ? PastSpans(EdVillagerBuffer, g_world.kept) : 0, PastFishers(EdVillagerBuffer));
+ }
+ 
+ // EdLoadVillager: villager index's data lies in arena from quad from to its used now.
+@@ -2541,6 +2559,8 @@
+     if (::GameMode == ED_MODE_FISHING && !g_fishing[fisher].on && Together() && !Mutated("apart_fishing_kept") && !Mutated("live_fishing_mode")) {
+         BuffersTake(g_buffers[fisher]);
+         g_buffers[fisher].valid = true;
++        // (modded co-op: theirs from here is their data and an arena's room for a catch or a bait; the town's villagers load past it: PastFishers)
++        g_buffers[fisher].villager.limit = std::min(g_buffers[fisher].villager.limit, g_buffers[fisher].villager.used + static_cast<int>(kArenaBytes / 16));
+         FishingStarts(fisher, "carried from apart by the merge");
+         // coop-dayhouses: the board's clip point retail put on the town's ground apart is its fishing's own from here
+         if (pEditGround != nullptr && !(pEditGround->clip_plane[3] <= 0.0f) && !Mutated("event_clip_shared")) {
