@@ -1,0 +1,12 @@
+diff --git a/port/src/game/effectmacro.cpp b/port/src/game/effectmacro.cpp
+index 8ca0b82..a9ceeed 100644
+--- a/port/src/game/effectmacro.cpp
++++ b/port/src/game/effectmacro.cpp
+@@ -324,6 +324,7 @@ void DrawBands(std::vector<gfx::Vertex2D> &triangles, gfx::TextureHandle image,
+     state.blend = true;
+     state.fog = false;
+     state.cull = gfx::CullMode::None;
++    state.screen_space = true; // the whole picture: an in-between frame must not move it as a sprite standing in the world
+     state.alpha = {.a = 2, .b = 1, .c = 0, .d = 1, .fix = 0x80};
+     gfx::Draw2D(gfx::Primitive::Triangles, triangles, binding, state);
+     for (gfx::Vertex2D &vertex : triangles) {
