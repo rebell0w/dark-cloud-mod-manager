@@ -1,0 +1,44 @@
+--- a/port/src/ui/area_card.cpp
++++ b/port/src/ui/area_card.cpp
+@@ -42,7 +42,7 @@
+     {.card = "mt01",  .english = "NORUNE VILLAGE"    },
+     {.card = "mt02",  .english = "MATATAKI VILLAGE"  },
+     {.card = "mt03",  .english = "QUEENS"            },
+-    {.card = "mt04",  .english = "MUSKA RACKA"       },
++    {.card = "mt04",  .english = "MUSKA LACKA"       },
+     {.card = "mt05",  .english = "MOON FACTORY"      },
+     {.card = "mt101", .english = "DIVINE BEAST CAVE" },
+     {.card = "mt102", .english = "WISE OWL FOREST"   },
+--- a/port/src/coop/coop_worlds.cpp
++++ b/port/src/coop/coop_worlds.cpp
+@@ -10003,7 +10003,7 @@
+ enum StoryStart { kStartAsk, kStartBesideGoes };
+ constexpr StoryStart kStoryStart = kStartAsk;
+ 
+-const char *const kTowns[5] = {"Norune", "Matataki", "Queens", "Muska Racka", "Yellow Drops"};
++const char *const kTowns[5] = {"Norune", "Matataki", "Queens", "Muska Lacka", "Yellow Drops"};
+ 
+ // Each room's arrival script read once, every room of the five towns (the rooms are named i0Th01 ... and i0Tc01 ...: each
+ // name tried, the ones with a script read), at the first town tick. The room's own script is loaded only with the room, so
+--- a/port/src/coop/coop_opener.cpp
++++ b/port/src/coop/coop_opener.cpp
+@@ -1251,7 +1251,7 @@
+ // N Atla of the first dungeon laid out still to be found are taken as GetAtraData takes them (a floor's open slot and the entry's
+ // count), with nothing given, as a lost content leaves them.
+ int AtlaContentRepairAfterLoad(CSaveData *save, CUserStatus *status) {
+-    static const char *const kTowns[6] = {"Norune", "Matataki", "Queens", "Muska Racka", "the Moon Sea's town", "the Gallery's town"};
++    static const char *const kTowns[6] = {"Norune", "Matataki", "Queens", "Muska Lacka", "the Moon Sea's town", "the Gallery's town"};
+     static const int         kCenter[6] = {8, 9, 9, 9, 8, 13};
+     static const int         kMax[6] = {15, 17, 18, 18, 15, 25};
+     static const int         lose = TestEnvInt("DC_COOP_TEST_ATLA_CONTENT_LOST", 0);
+--- a/port/src/debug_start.cpp
++++ b/port/src/debug_start.cpp
+@@ -44,7 +44,7 @@
+     {"Norune Village",     -1, 0},
+     {"Matataki Village",   -1, 1},
+     {"Queens",             -1, 2},
+-    {"Muska Racka",        -1, 3},
++    {"Muska Lacka",        -1, 3},
+     {"Yellow Drops",       -1, 4},
+     {"Divine Beast Cave",  0,  0},
+     {"Wise Owl Forest",    1,  1},
