@@ -1,0 +1,21 @@
+diff --git a/port/src/coop/coop_worlds.cpp b/port/src/coop/coop_worlds.cpp
+index 9d56c44..446f398 100644
+--- a/port/src/coop/coop_worlds.cpp
++++ b/port/src/coop/coop_worlds.cpp
+@@ -1332,6 +1332,16 @@ bool MergeReady() {
+     if (CoopWorldsArriveHoldsMerge()) {
+         return false;
+     }
++    // (modded: a town's arrival event has not put its player anywhere yet: the town loads them at its origin, in Queens out under the
++    // sea, and a merge then kept them there, the event that moves them to the gate lost with their world.)
++    if (g_state.apart && SceneOutdoors() && Chara != nullptr) {
++        sceVu0FVECTOR at;
++
++        Chara->GetPosition(at);
++        if (at[0] == 0.0f && at[2] == 0.0f) {
++            return false;
++        }
++    }
+     // coop-entrwin test hook (DC_WORLDS_TEST_LEAD_HOLDS_LINK=1, x-entrwin-closed): the entrance window's lead is not ready to merge while
+     // its own walk-in runs, so the walker's join comes after the lead's walk-in has ended: the window closes before the link
+     // (WalkInTick), every run, as it did by itself with the walker a moment before the lead's end (the probe's OUT OF SYNC).

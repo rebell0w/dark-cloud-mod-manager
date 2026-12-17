@@ -1,0 +1,201 @@
+diff --git a/port/src/data/model_gltf.cpp b/port/src/data/model_gltf.cpp
+index d26218a..9852327 100644
+--- a/port/src/data/model_gltf.cpp
++++ b/port/src/data/model_gltf.cpp
+@@ -44,6 +44,7 @@ struct Replaced {
+     std::size_t                            mesh;
+     std::optional<std::size_t>             skin; // a skinned mesh's: the glTF skin it bends with
+     std::vector<std::array<float, 16>>     to_game; // and per joint, its points to the game's (SkinToGame)
++    std::uint32_t                          id = 0; // which replacement it is, alike on every copy (ReplacementId); 0: a skinned or added one
+ };
+ 
+ } // namespace
+@@ -1210,7 +1211,14 @@ void RegisterReplacements(State &state, const std::string &alias, const Json &en
+         const std::uint32_t mdt = dcdata::Le32(place.data() + at + 40);
+         const auto          mesh = meshes.find(std::string(name, strnlen(name, 32)));
+         if (mdt != 0 && mdt < place.size() && mesh != meshes.end()) {
+-            state.replaced[place.data() + mdt] = mesh->second;
++            Replaced &here = state.replaced[place.data() + mdt] = mesh->second;
++            if (!here.skin) {
++                here.id = 0x811c9dc5u;
++                for (const char c : alias + '#' + mesh->first) {
++                    here.id = (here.id ^ static_cast<std::uint8_t>(c)) * 0x01000193u;
++                }
++                here.id |= 1u;
++            }
+             found++;
+         }
+         const std::uint32_t step = dcdata::Le32(place.data() + at + 4);
+@@ -1515,6 +1523,25 @@ void Splice(std::string_view path, std::span<std::uint8_t> bytes) {
+     }
+ }
+ 
++std::uint32_t ReplacementId(const void *mdt) {
++    State                      &state = Shared();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    const auto                  found = state.replaced.find(static_cast<const std::uint8_t *>(mdt));
++    return found == state.replaced.end() ? 0 : found->second.id;
++}
++
++void CopyReplacement(const void *from, const void *to) {
++    State                      &state = Shared();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    const auto                  found = state.replaced.find(static_cast<const std::uint8_t *>(from));
++    if (found == state.replaced.end()) {
++        state.replaced.erase(static_cast<const std::uint8_t *>(to));
++        return;
++    }
++    const Replaced replaced = found->second;
++    state.replaced[static_cast<const std::uint8_t *>(to)] = replaced;
++}
++
+ bool Replacement(const void *mdt, std::vector<ReplacementPrimitive> &out) {
+     State                      &state = Shared();
+     std::lock_guard<std::mutex> lock(state.mutex);
+diff --git a/port/src/data/model_gltf.hpp b/port/src/data/model_gltf.hpp
+index faa47e4..732cff1 100644
+--- a/port/src/data/model_gltf.hpp
++++ b/port/src/data/model_gltf.hpp
+@@ -85,6 +85,13 @@ bool ReplacementSkinOf(const void *mdt, ReplacementSkin &out);
+  */
+ bool Replacement(const void *mdt, std::vector<ReplacementPrimitive> &out);
+ 
++/**
++ * Which replacement the MDT at `mdt` has, the same number on every co-op copy; 0: none, or a skinned or added one.
++ * CopyReplacement gives a copy of that MDT at `to` the same one (none when `from` has none, or is null).
++ */
++std::uint32_t ReplacementId(const void *mdt);
++void          CopyReplacement(const void *from, const void *to);
++
+ /**
+  * An object a mod adds to a scene: a copy of one of the scene's objects (with the objects under it) at a
+  * transform of its own, optionally drawn with a mesh of the scene's .mod.gltf. Mods list them beside the
+diff --git a/port/src/render/draw3d.hpp b/port/src/render/draw3d.hpp
+index 3d90fd5..1955b4c 100644
+--- a/port/src/render/draw3d.hpp
++++ b/port/src/render/draw3d.hpp
+@@ -268,2 +268,3 @@ struct Draw3DVisual {
+     bool                                immediate = false;                  /**< Whether the geometry is drawn per frame. */
++    uint32_t                            source_mod = 0; // modded co-op: the mod's replacement its model had (model_gltf::ReplacementId)
+     bool                                cache_strip_runs_on_finish = false; /**< Model builders opt in before finalization. */
+diff --git a/port/src/game/visualvu1.cpp b/port/src/game/visualvu1.cpp
+index 58a2c7d..e80ddab 100644
+--- a/port/src/game/visualvu1.cpp
++++ b/port/src/game/visualvu1.cpp
+@@ -723,26 +723,40 @@ std::unordered_map<uint32_t, std::vector<unsigned int>> g_library;
+ std::vector<uint32_t>                                    g_library_order;
+ size_t                                                   g_library_bytes = 0;
+ 
+-void KeepModel(const unsigned int *data, uint32_t print) {
+-    const size_t size = reinterpret_cast<const MDT_HEADER *>(data)->size;
+-    if (size < sizeof(MDT_HEADER) || size > kLibraryModelBytes || g_library.count(print) != 0) {
++// Modded co-op: a model a mod's .mod.gltf draws is kept with that replacement too, under its print and the replacement's id (mod). Many of a
++// mod's parts are made on one model of the game's (Georama Plus: Norune's road), so by its print alone each of them, gone from where
++// the other copy's block named it, was built again as the bare road: the Aquarium, Bait Shop and Tackle Shed were flat squares for one who rejoined.
++void KeepModel(const unsigned int *data, uint32_t print, uint32_t mod = 0) {
++    const size_t   size = reinterpret_cast<const MDT_HEADER *>(data)->size;
++    const uint32_t key = print ^ mod;
++    if (size < sizeof(MDT_HEADER) || size > kLibraryModelBytes) {
+         return;
+     }
+-    g_library[print].assign(data, data + (size + 3) / 4);
+-    g_library_order.push_back(print);
++    if (const auto it = g_library.find(key); it != g_library.end()) {
++        if (mod != 0 && it->second.data() != data) {
++            dc::data::model_gltf::CopyReplacement(data, it->second.data()); // (the mod's data may have been read again)
++        }
++        return;
++    }
++    g_library[key].assign(data, data + (size + 3) / 4);
++    if (mod != 0) {
++        dc::data::model_gltf::CopyReplacement(data, g_library[key].data());
++    }
++    g_library_order.push_back(key);
+     g_library_bytes += size;
+     while (g_library_bytes > kLibraryBytes && !g_library_order.empty()) {
+         auto it = g_library.find(g_library_order.front());
+         g_library_order.erase(g_library_order.begin());
+         if (it != g_library.end()) {
+             g_library_bytes -= it->second.size() * 4;
++            dc::data::model_gltf::CopyReplacement(nullptr, it->second.data());
+             g_library.erase(it);
+         }
+     }
+ }
+ 
+-unsigned int *KeptModel(uint32_t print) {
+-    auto it = g_library.find(print);
++unsigned int *KeptModel(uint32_t print, uint32_t mod = 0) {
++    auto it = g_library.find(print ^ mod);
+     return it != g_library.end() && MdtPrint(it->second.data()) == print ? it->second.data() : nullptr;
+ }
+ 
+@@ -863,7 +877,7 @@ Draw3DVisual *Draw3DEnsureVisual(CVisualVu1 *owner, unsigned int *block) {
+         return visual;
+     }
+     unsigned int *source = BlockSource(block);
+-    if (visual != nullptr && (visual->immediate || (visual->source == source && visual->source_print == block[11]))) {
++    if (visual != nullptr && (visual->immediate || (visual->source == source && visual->source_print == block[11] && visual->source_mod == block[12]))) {
+         return RemakeAfterStateSet(owner, block, visual);
+     }
+     // coop-b6monsters (Jep's 2026-11-04 pack 8 run, x-floor7-zone): on the copy that joined a scene part-way, a block the state
+@@ -892,7 +906,14 @@ Draw3DVisual *Draw3DEnsureVisual(CVisualVu1 *owner, unsigned int *block) {
+                          first_word_only ? "taken for whole, read past the arena (source_whole)" : "not read");
+         }
+     }
+-    unsigned int *model = whole && MdtPrint(source) == block[11] ? source : KeptModel(block[11]);
++    const bool    here = whole && MdtPrint(source) == block[11];
++    unsigned int *model = here ? source : nullptr;
++    if (block[12] != 0 && (model == nullptr || dc::data::model_gltf::ReplacementId(model) != block[12])) {
++        model = KeptModel(block[11], block[12]); // modded co-op: a mod's replacement of it
++    }
++    if (model == nullptr) {
++        model = here ? source : KeptModel(block[11]);
++    }
+     // coop-b1lesson: or the other copy's scene's model, from this copy's own read of the packs that scene read.
+     if (model == nullptr) {
+         model = CoopWorldsSceneModel(block[11]);
+@@ -924,7 +945,7 @@ Draw3DVisual *Draw3DEnsureVisual(CVisualVu1 *owner, unsigned int *block) {
+     }
+     if (model != nullptr) {
+         // The build names its model in the block; the block keeps the name it came with (both copies' bytes alike).
+-        const unsigned int named[3] = {block[9], block[10], block[11]};
++        const unsigned int named[4] = {block[9], block[10], block[11], block[12]};
+         u_int *const       was_data = owner->vu_data;
+         const u_int        was_size = owner->vu_size;
+         const int          untextured = g_untextured_strips;
+@@ -954,6 +975,7 @@ Draw3DVisual *Draw3DEnsureVisual(CVisualVu1 *owner, unsigned int *block) {
+     if (visual != nullptr) {
+         visual->source = source;
+         visual->source_print = block[11];
++        visual->source_mod = block[12];
+     }
+     return RemakeAfterStateSet(owner, block, visual);
+ }
+@@ -1106,9 +1128,14 @@ int CVisualVu1::CreateVUdataFromMDT(u_int *block, u_int *data, int /*unknown0*/,
+     visual.source = data;
+     visual.source_print = MdtPrint(data);
+     KeepModel(data, visual.source_print);
++    visual.source_mod = dc::data::model_gltf::ReplacementId(data);
++    if (visual.source_mod != 0) {
++        KeepModel(data, visual.source_print, visual.source_mod);
++    }
+     block[9] = static_cast<unsigned int>(reinterpret_cast<uintptr_t>(data));
+     block[10] = static_cast<unsigned int>(reinterpret_cast<uintptr_t>(data) >> 32);
+     block[11] = visual.source_print;
++    block[12] = visual.source_mod;
+     visual.vertex_colour = view.colour != nullptr;
+     if (std::vector<dc::data::model_gltf::ReplacementPrimitive> parts;
+         dc::data::model_gltf::Replacement(data, parts) && !SameShape(view, parts)) {
+diff --git a/port/src/render/draw3d_visual.cpp b/port/src/render/draw3d_visual.cpp
+index cf72e33..768bd2c 100644
+--- a/port/src/render/draw3d_visual.cpp
++++ b/port/src/render/draw3d_visual.cpp
+@@ -84,6 +84,7 @@ void TagBlock(unsigned int *block) {
+     block[9] = 0;
+     block[10] = 0;
+     block[11] = 0;
++    block[12] = 0; // (modded co-op: the mod's replacement of that model)
+ }
+ 
+ } // namespace
