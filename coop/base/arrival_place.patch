@@ -12,7 +12,7 @@ index 9d56c44..446f398 100644
 +        sceVu0FVECTOR at;
 +
 +        Chara->GetPosition(at);
-+        if (at[0] == 0.0f && at[2] == 0.0f) {
++        if (at[0] * at[0] + at[2] * at[2] < 4.0f) { // (a first step's nudge off it counts as there)
 +            return false;
 +        }
 +    }

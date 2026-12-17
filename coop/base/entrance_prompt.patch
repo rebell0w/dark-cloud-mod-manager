@@ -1,0 +1,78 @@
+--- a/port/src/coop/coop_worlds.cpp
++++ b/port/src/coop/coop_worlds.cpp
+@@ -17907,6 +17907,11 @@
+     return IntoDungeonOnly(program, event_no);
+ }
+ 
++// Modded co-op 0.3.1.32: a way into a dungeon that draws its "!" (_DRAW_EXCLAMATION_MARK, 10) and waits for Cross.
++bool CoopWorldsDungeonPrompt(const void *program, int event_no) {
++    return IntoDungeonOnly(program, event_no) && ScriptExtCalls(static_cast<const RS_PROG_HEADER *>(program), event_no, 10, nullptr, 0) > 0;
++}
++
+ // coop-pt1109f: a town event that is a story scene, not a door (DoorEventApart's note): it writes story and is no way into a dungeon alone.
+ bool CoopWorldsStorySceneLeaves() {
+     if (mode != GAME_MODE_EDIT || EdInteriorFlag != 0 || !g_script_exit || EdEventData == nullptr || EdEventInfo.event_no <= 0) {
+@@ -18028,6 +18033,13 @@
+             reach_tick = g_state.tick;
+             return true;
+         }
++    }
++
++    // Modded co-op 0.3.1.32: the other ways in that wait for Cross at their "!" (the submarine at Queens' dock, event 11 of gedit/s09; five
++    // later dungeons' entrances) are started by a walk each tick in their reach too, and with no Cross their script only draws its "!"
++    // (_DRAW_EXCLAMATION_MARK, 10) and ends: no split before the Cross, as for the cave door above.
++    if (EdPadDown(0x40, 1) == 0 && CoopWorldsDungeonPrompt(program, event_no)) {
++        return true;
+     }
+ 
+     const int starter = TownStarter();
+--- a/port/src/coop/coop_worlds.hpp
++++ b/port/src/coop/coop_worlds.hpp
+@@ -396,6 +396,7 @@
+ // coop-exitscene: a town event about to start whose only way out is into a dungeon splits a pair together first; whether
+ // this copy runs it (DC_WORLDS_MUTATE=dungeon_event_together: both run it till its jump, as before).
+ bool CoopWorldsIntoDungeonOnly(const void *program, int event_no); // coop-pt1109c
++bool CoopWorldsDungeonPrompt(const void *program, int event_no); // Modded co-op 0.3.1.32: one that waits for Cross at its "!"
+ bool CoopWorldsStayedHere(); // coop-pt1109f: apart, and this copy is the one that stayed when the other left
+ bool CoopWorldsDungeonEventAlone(const void *program, int event_no);
+ // coop-doorgate: Norune's cave door while B1's opening scene is unseen, used by player `asker` (1 or 2) while the other player
+--- a/port/src/game/editloop.cpp
++++ b/port/src/game/editloop.cpp
+@@ -833,6 +833,12 @@
+     std::fflush(stderr);
+ }
+ 
++// Modded co-op 0.3.1.32: a walker's Cross runs a dungeon's way in; with player 1 in its reach too his walk has queued it already (each tick,
++// for its "!"), and it is the walker's unless his own Cross is down (CoopTownMapEventQueued).
++static bool WalkerRunsEvent(int event_no) {
++    return (start_event_no == event_no && CoopTownMapEventQueued(event_no)) || RunEvent(event_no, NowCamera) != 0;
++}
++
+ // coop-worlds: player 2's own door (Jep's 2026-10-21 rule: she can use doors too). Linked and together, her partner
+ // within a door's trigger range and her Cross (the agreed pad, so both copies on the same tick): she goes in and the
+ // copies split (GotoInterior's hook), player 1's copy staying outside. Not a door its story still holds
+@@ -855,6 +861,15 @@
+     if (CoopDebug()) {
+         std::fprintf(stderr, "worlds: player %d's Cross at (%.0f %.0f %.0f) facing %.2f: event %d kind %d\n", player, pos[0], pos[1], pos[2], rot[1], found,
+                      found != 0 ? (int) param.kind : -1);
++    }
++
++    // Modded co-op 0.3.1.32: the other dungeons' ways in (the submarine, ...) are event points with their "!", not doors: every walker's, as the cave's.
++    if (found != 0 && param.kind == ED_EVENT_POINT_EVENT && param.point != NULL && CoopWorldsDungeonPrompt(EdEventData, param.point->side)) {
++        if (CoopTownWalkerDoorTakesOver(player, true) && WalkerRunsEvent(param.point->side)) {
++            CoopWorldsPadPress(kInputCross);
++            CoopWorldsTownEventBy(player);
++        }
++        return;
+     }
+ 
+     if (found == 0 || param.kind != ED_EVENT_POINT_DOOR || param.point == NULL) {
+@@ -872,7 +887,7 @@
+     // door did nothing. DC_COOP_MUTATE=town_exits_two_only (twin, in CoopTownHerCaveDoorShut): player 2's alone, as before.)
+     if (strcmp(param.point->destination, "dungeon") == 0) {
+         if (CoopWorldsMutated("no_partner_cave") || CoopTownHerCaveDoorShut(player) ||
+-            !CoopTownWalkerDoorTakesOver(player, true) || RunEvent(130, NowCamera) == 0) {
++            !CoopTownWalkerDoorTakesOver(player, true) || !WalkerRunsEvent(130)) {
+             return;
+         }
+ 
