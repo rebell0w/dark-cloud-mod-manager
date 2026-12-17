@@ -1,0 +1,100 @@
+--- a/port/src/coop/coop_town.cpp
++++ b/port/src/coop/coop_town.cpp
+@@ -11375,6 +11375,9 @@
+     }
+ 
+     g_indoor.on = false; // coop-inbuild
++    // The walk record too: it says "in the room" until his next walk step, and the fishing shop or aquarium opened on the first step out
++    // of a house skips that step: the others then walked on the parts of the room that is gone (crash, Queens, 0.3.1.32).
++    EdMoveCharaInfo.interior = false;
+ 
+     // coop-machotalk: her own talk outdoors stands her (EdTalkMode turns her to the villager and steps her, CoopTownHerTalkStepIn),
+     // shown where it has her, as in a room (CoopTownInteriorStep). coop-eventslots: her own event in her parked slot too (its main character).
+@@ -18272,8 +18275,8 @@
+         drawn = ED_MODE_GEORAMA;
+     }
+ 
+-    // Her own Georama, on her copy only.
+-    if (coop::ThisCopyJoins() && CoopGeoramaWalkerBuilds(coop::LinkPlayer())) { // (coop-six5 N5: players 2-6)
++    // Her own Georama, on her copy only (not over a scene or event of the town's: she watches it as everyone does).
++    if (mode != ED_MODE_EVENT && coop::ThisCopyJoins() && CoopGeoramaWalkerBuilds(coop::LinkPlayer())) { // (coop-six5 N5: players 2-6)
+         drawn = CoopP2DrawnMode() >= 0 ? CoopP2DrawnMode() : drawn;
+     }
+ 
+--- a/port/src/coop/coop_georama.hpp
++++ b/port/src/coop/coop_georama.hpp
+@@ -38,6 +38,8 @@
+ // both copies, after the town's own mode step: her Select opens or closes it, and while it is open her editor steps.
+ // CoopP2Building: whether it is open now. Reset with the session (CoopResetForSession).
+ bool CoopP2Building();
++// Whether the editor stepping now is a walker's own while the town plays a scene or event.
++bool CoopGeoramaInScene();
+ bool CoopGeoramaWalkerBuilds(coop::MaybePlayer player); // (coop-a3-georamawalkers: by player; the int entry for callers not yet typed)
+ bool CoopGeoramaWalkerBuilds(int player); // coop-daytrans2: walker n's (1 up) own Georama open, every copy alike (the game's player's: retail's mode)
+ // coop-integrate1118: the steer row's port the Georama cursor's move reads (editloop.cpp MoveEditCursor): 1 while player 2's editor is
+--- a/port/src/coop/coop_georama_own.cpp
++++ b/port/src/coop/coop_georama_own.cpp
+@@ -753,6 +753,10 @@
+     return g_own.on;
+ }
+ 
++bool CoopGeoramaInScene() {
++    return g_own.swapped && g_own.town_mode == ED_MODE_EVENT;
++}
++
+ // coop-daytrans2 (design for three): whether walker n (1 up, beside the game's player) has their own Georama open, every copy alike (the game's
+ // player's is retail's mode; walkers past the second have none of their own yet).
+ bool CoopGeoramaWalkerBuilds(coop::MaybePlayer player) {
+@@ -838,7 +842,8 @@
+     }
+ 
+     // Her copy draws her Georama from her editor (its camera, cursor and selection), player 1's put back after.
+-    if (coop::LinkPlayer().n() == GeoramaStepPlayer() && g_own.on && !Mutated("georama_no_draw_swap")) {
++    // (Not while the town plays a scene or event: that is on every screen, its talk too.)
++    if (coop::LinkPlayer().n() == GeoramaStepPlayer() && g_own.on && GameMode != ED_MODE_EVENT && !Mutated("georama_no_draw_swap")) {
+         SwapIn();
+ 
+         // But the edit camera stays player 1's through the frame: the town's drawing steps and culls its effects from
+@@ -1275,6 +1280,7 @@
+     int           to_clear[10]; // it was clear of parts then
+ };
+ void VillagersMoveBlocked();
++bool VillagerHeld(int i);
+ VillagersWatch g_villagers_watch{}; // (state set: a resync with a Georama open keeps it)
+ COOP_SHARED(g_villagers_watch);
+ std::uint32_t  g_villagers_test_drawn = 0; // DC_COOP_TEST_VILLAGERS_BLOCK's villagers drawn for the test (no house up in a fixture's Norune)
+@@ -1327,6 +1333,10 @@
+         return;
+     }
+     for (int i = 0; i < 10; i++) {
++        if (VillagerHeld(i)) { // a scene moves its villagers on each copy a hair apart: their places from before it are kept (desync, 0.3.1.32)
++            continue;
++        }
++
+         sceVu0FVECTOR at = {0.0f, 0.0f, 0.0f, 1.0f};
+ 
+         if (VillagerOnShow(i)) {
+--- a/port/src/coop/coop_worlds.cpp
++++ b/port/src/coop/coop_worlds.cpp
+@@ -18969,7 +18969,7 @@
+     COOP_LOCAL_FN(test) static bool              together_done = false;
+ 
+     if ((pick_together != nullptr || story_event != nullptr) && !together_done && On() && g_state.up && !CoopWorldsApart() && program != nullptr &&
+-        EdInteriorFlag == 0 && NetplayJobStateFileLoaded() && !NetplayStateLoadPending()) {
++        EdInteriorFlag == 0 && (NetplayJobStateFileLoaded() || TestEnvOn("DC_WORLDS_TEST_STORY_ANYWHERE")) && !NetplayStateLoadPending()) {
+         const char *spec = pick_together != nullptr ? pick_together : story_event;
+         const char *colon = std::strchr(spec, ':');
+         const int   event_no = colon != nullptr ? std::atoi(colon + 1) : 0;
+--- a/port/src/game/editloop.cpp
++++ b/port/src/game/editloop.cpp
+@@ -5708,6 +5708,10 @@
+     EditCamera.FollowOn();
+     EditCamera.SetFollow(pos[0], pos[1], pos[2]);
+ 
++    if (CoopGeoramaInScene()) { // the town plays a scene beside this editor: the message window is the scene's
++        return;
++    }
++
+     if (EditMenuStatus.mode == EDIT_MENU_MODE_CLOSED) {
+         float walk[4];
+ 
