@@ -1,6 +1,6 @@
 --- a/port/src/coop/coop_worlds.cpp
 +++ b/port/src/coop/coop_worlds.cpp
-@@ -9844,6 +9844,38 @@
+@@ -9844,6 +9844,42 @@
  
  static bool CoopWorldsTakeExitDecide(int next_map);
  
@@ -16,21 +16,25 @@
 +COOP_LOCAL(g_agreed_carry, "the agreed item scene's maps still to leave together");
 +
 +static bool AgreedSceneGoes(int next_map) {
-+    if (Mutated("item_scene_exit_splits")) {
-+        return false;
-+    }
-+    bool its = false;
++    const bool item_off = Mutated("item_scene_exit_splits");
++    bool       its = false;
 +
 +    if (mode == GAME_MODE_DUNGEON) {
-+        its = g_agreed_script >= 0 && selectMapNo == g_agreed_map && UserStatus != nullptr && UserStatus->cur_floor == g_agreed_floor &&
++        its = !item_off && g_agreed_script >= 0 && selectMapNo == g_agreed_map && UserStatus != nullptr && UserStatus->cur_floor == g_agreed_floor &&
 +              EdEventInfo.return_code == ED_EVENT_RETURN_MAP_JUMP; // (the last script's end, its jump: running_script_no is -1 by then)
 +        g_agreed_script = -1;
++        // (REBEL's 0.3.1.34 play: La Saia's end scene jumped to map 44's event 300, player 2 left on the boss floor.) A floor script's
++        // jump into a story scene (a map's event 300 and up) is the story's: every copy plays it. DC_WORLDS_MUTATE=story_jump_splits (twin).
++        if (!its && EdEventInfo.return_code == ED_EVENT_RETURN_MAP_JUMP && next_map < 200 && StartEventNo >= 300 && !Mutated("story_jump_splits")) {
++            its = true;
++            std::fprintf(stderr, "worlds: a floor's script jumps into a story scene (map %d, event %d): every copy plays it\n", next_map, (int) StartEventNo);
++        }
 +    } else if (g_agreed_carry) {
 +        its = g_script_exit;
 +    }
 +    g_agreed_carry = its && next_map < 200;
 +    if (its) {
-+        std::fprintf(stderr, "worlds: the item scene every player agreed to leaves for map %d at link tick %lld: every copy goes\n", next_map, (long long) g_state.tick);
++        std::fprintf(stderr, "worlds: the scene every player is in leaves for map %d at link tick %lld: every copy goes\n", next_map, (long long) g_state.tick);
 +        std::fflush(stderr);
 +    }
 +    return its;
@@ -39,7 +43,7 @@
  // coop-daycrash: this copy leaves the town (a building, a map or a script's way out): the time of day's event in its world slot ends
  // here first (CoopDayTransTownLeft), as a zone load ends it.
  bool CoopWorldsTakeExit(int next_map) {
-@@ -9898,6 +9930,10 @@
+@@ -9898,6 +9934,10 @@
      if (mode == GAME_MODE_DUNGEON && UserStatus != nullptr && UserStatus->hp[UserStatus->cur_chara] <= 0 && coop::BothDown() && !Mutated("gameover_splits")) {
          std::fprintf(stderr, "worlds: the game over leaves the floor for map %d at link tick %lld: every copy goes\n", next_map, (long long) g_state.tick);
          std::fflush(stderr);
@@ -50,7 +54,7 @@
          return true;
      }
  
-@@ -13098,9 +13134,10 @@
+@@ -13098,9 +13138,10 @@
  
  // A town's story arrival, from the disc's town scripts (event 128, read by hand): the map, the game flag that marks it seen (the
  // script reads it and sets it as the scene starts), and what else its script asks: the map it came from (_GET_OLD_MAPNO, -1 any)
@@ -63,7 +67,7 @@
  };
  constexpr Story kStories[] = {
      {0, 40, 200, 0},  // Norune: back from the cave (old map 200: the script reads _GET_OLD_MAPNO - 1) with one of Norune's Atla
-@@ -13109,6 +13146,11 @@
+@@ -13109,10 +13150,15 @@
      {13, 19, -1, -1}, // the field maps s03, s04 and s09: each its first visit
      {14, 8, -1, -1},
      {19, 7, -1, -1},
@@ -75,7 +79,12 @@
  };
  
  enum Role { kNone = 0, kStarter = 1, kJoinerHeld = 2, kComing = 3 };
-@@ -13154,12 +13196,15 @@
+-enum Step { kCall = 0, kYes = 1, kNo = 2, kStarted = 3 };
++enum Step { kCall = 0, kYes = 1, kNo = 2, kStarted = 3, kOnItsWay = 4 };
+ 
+ struct ArriveState {
+     int  role = kNone;
+@@ -13154,12 +13200,15 @@
  }
  
  // The seen mark of this town's story arrival when it would play now on this copy, else -1.
@@ -92,16 +101,121 @@
              continue;
          }
          if (s.from >= 0 && OldMapNo != s.from) {
-@@ -13476,7 +13521,7 @@
+@@ -13242,7 +13291,7 @@
+ } // namespace arrive
+ 
+ // This copy, held as a joiner: the starter's question is asked here too (its yes is ready at once: it is in the town already).
+-void ArriveHoldAsJoiner(int starter, int event) {
++void ArriveHoldAsJoiner(int starter, int event, bool came = false) {
+     using namespace arrive;
+     char line[200];
+ 
+@@ -13250,6 +13299,13 @@
+     g.starter = starter;
+     g.event = event;
+     g_state.first_here = false; // (an arriver: a merge goes by the starter's state)
++    if (came) {
++        std::snprintf(line, sizeof line, "this copy (player %d) came to %s for player %d's story (its yes given on the way): held till it starts, ready",
++                      Self(), TownName(g.town), starter);
++        Say(line);
++        QueueProgress(kWhatArrive, g.town, event, kYes, starter);
++        return;
++    }
+     std::snprintf(line, sizeof line, "this copy (player %d) holds its arrival in %s: player %d starts its story; asked to join, in the town already",
+                   Self(), TownName(g.town), starter);
+     Say(line);
+@@ -13264,7 +13320,7 @@
+     // (coop-six wave 4 (4g): linked, the host's answer goes to the player apart that called alone)
+     if (MyRole() == LinkRole::Host && !g_state.apart && NetplayLinkUp() && asked.from >= 2 && asked.from <= coop::kMaxPlayers && !Mutated("star_arrivals_dropped")) {
+         FanOutPush(PlayerBit(asked.from), 0, kWhatArrive, asked.map, asked.floor, yes ? kYes : kNo, asked.from);
+-    } else {
++    } else if (!(yes && g.role != kJoinerHeld && !Mutated("arrival_comes_late"))) { // (a yes on its way: kOnItsWay, below)
+         QueueProgress(kWhatArrive, asked.map, asked.floor, yes ? kYes : kNo, asked.from);
+     }
+     if (g.role == kJoinerHeld && g.town == asked.map) {
+@@ -13280,9 +13336,18 @@
+         g.event = asked.floor;
+         g.starter = asked.from;
+     }
++    // (REBEL's 0.3.1.34 play: the Moon Orb's scene left Brownboo at once; player 2, sent there as it started, waited black through
++    // all of it.) A yes sets off now and counts once this copy is held in the town too (CoopWorldsTownArrivalHolds): the scene starts
++    // with both there, each playing it. DC_WORLDS_MUTATE=arrival_comes_late (twin): it goes as the scene starts, as before.
++    const bool now = yes && !Mutated("arrival_comes_late");
++
+     std::snprintf(line, sizeof line, "this copy (player %d) answers player %d's story arrival in %s: %s", Self(), asked.from, TownName(asked.map),
+-                  yes ? "coming: it goes to the town as the scene starts" : "not now");
++                  !yes ? "not now" : now ? "coming: it goes to the town now, its yes counts once it is there" : "coming: it goes to the town as the scene starts");
+     Say(line);
++    if (now) {
++        QueueProgress(kWhatArrive, asked.map, asked.floor, kOnItsWay, asked.from);
++        NetplayGoToTown(asked.map);
++    }
+ }
+ 
+ 
+@@ -13326,6 +13391,11 @@
+         CallReceived(from, town, kTownStoryTo, event, -1);
+         return;
+     }
++    if (step == kOnItsWay) {
++        std::snprintf(line, sizeof line, "player %d is on its way to %s: its yes counts once it is there (held with this copy)", from, TownName(town));
++        Say(line);
++        return;
++    }
+     if (step == kYes || step == kNo) {
+         if (g.role == kStarter && g.town == town && BoxOpen()) {
+             coop::ready::Answer(from, step == kYes);
+@@ -13350,10 +13420,15 @@
+     g_call_queue.erase(std::remove_if(g_call_queue.begin(), g_call_queue.end(), [&](const CallAsk &a) { return a.from == from && a.to == kTownStoryTo; }),
+                        g_call_queue.end());
+     if (g.role == kComing && g.town == town) {
+-        std::snprintf(line, sizeof line, "player %d's story arrival in %s started: this copy (player %d) goes there", from, TownName(town), Self());
++        const bool on_way = !Mutated("arrival_comes_late"); // (set off at its yes already: ArriveAnswer)
++
++        std::snprintf(line, sizeof line, "player %d's story arrival in %s started: this copy (player %d) %s", from, TownName(town), Self(),
++                      on_way ? "is on its way there already" : "goes there");
+         Say(line);
+         g = ArriveState{};
+-        NetplayGoToTown(town);
++        if (!on_way) {
++            NetplayGoToTown(town);
++        }
+     } else if (g.role == kJoinerHeld && g.town == town) {
+         std::snprintf(line, sizeof line, "player %d's story arrival in %s started: this copy's held arrival runs now (game flag %d = %d here)", from,
+                       TownName(town), g.flag, SaveData != nullptr && g.flag >= 0 ? (int) SaveData->GetGameFlag(g.flag) : -1);
+@@ -13476,8 +13551,10 @@
          }
          return false;
      }
 -    const int flag = StoryFlag(MapNo);
 +    const int flag = StoryFlag(MapNo, event_no);
      char      line[220];
++    const bool came = g.role == kComing && g.town == MapNo && !Mutated("arrival_comes_late"); // (set off at its yes: ArriveAnswer)
++    const int  came_starter = g.starter, came_event = g.event;
  
      if (g.role == kComing) {
-@@ -17358,6 +17403,13 @@
+         g = ArriveState{};
+@@ -13507,6 +13584,10 @@
+         return true;
+     }
+     if (flag < 0 || !OthersHere()) {
++        if (came) { // (no story of its own here: ready at once, the starter's scene not kept waiting)
++            Say("came for the other player's story but has none to hold here: its yes goes now");
++            QueueProgress(kWhatArrive, MapNo, came_event, kYes, came_starter);
++        }
+         if (flag >= 0) {
+             std::snprintf(line, sizeof line, "the story arrival in %s (game flag %d) plays on this copy alone: nobody else is in the game", TownName(MapNo), flag);
+             Say(line);
+@@ -13522,7 +13603,7 @@
+     // Another player holds this town's story already: this copy joins it (held, asked).
+     for (int p = 1; p <= coop::kMaxPlayers; p++) {
+         if (p != Self() && g_open[p].town == MapNo) {
+-            ArriveHoldAsJoiner(p, g_open[p].event);
++            ArriveHoldAsJoiner(p, g_open[p].event, came && p == came_starter);
+             return true;
+         }
+     }
+@@ -17358,6 +17439,13 @@
      }
  
      const bool started = coop::StartPickedItemScene(pick.user, pick.slot, pick.item, pick.shared);
@@ -115,13 +229,13 @@
  
      std::snprintf(line, sizeof line, "item scene: %s: player %d's item %d starts script %d (%s)",
                    all ? "every player said yes" : "START NOW", pick.user, pick.item,
-@@ -17977,6 +18029,12 @@
+@@ -17977,6 +18065,12 @@
  }
  
  bool CoopWorldsDungeonEventAlone(const void *program, int event_no) {
 +    // (Modded co-op 0.3.1.34: the agreed item scene's map, its event on into the dungeon: every copy runs it, and goes, AgreedSceneGoes)
-+    if (g_agreed_carry && !Mutated("item_scene_exit_splits")) {
-+        std::fprintf(stderr, "worlds: town event %d goes into a dungeon as part of the item scene every player agreed to: every copy runs it\n", event_no);
++    if (g_agreed_carry) {
++        std::fprintf(stderr, "worlds: town event %d goes into a dungeon as part of the scene every player is in: every copy runs it\n", event_no);
 +        std::fflush(stderr);
 +        return true;
 +    }
