@@ -202,6 +202,39 @@ def _check_table(ref, doc, label, report):
                 report(ERROR, f'{label}: record {i} "{k}" should be a {_shape(fields[k])}, not a {_shape(v)}')
 
 
+def _required_source(mgr, mod):
+    """{source file: text} as the mods `mod` requires (and those they require) leave it; what does not fit is their own check's to say."""
+    by_id, out = {m.id: m for m in mgr.mods()}, {}
+
+    def add(mid, seen):
+        if mid not in by_id or mid in seen:
+            return
+        seen.add(mid)
+        m = by_id[mid]
+        for r in _names(meta_of(m), 'requires'):
+            add(r, seen)
+        for rel in m.source_files():
+            out[rel] = core.read_text(os.path.join(m.source_dir, *rel.split('/')))
+        for pf in m.patch_files():
+            try:
+                parsed = core.parse_patch(core.read_text(pf))
+            except core.PatchError:
+                continue
+            for old, new, hunks in parsed:
+                rel = core.strip_prefix(new)
+                text = '' if core.strip_prefix(old) is None else out[rel] if rel in out else clean_source(mgr, rel) if rel else None
+                try:
+                    if text is not None:
+                        out[rel] = core.apply_hunks(text, hunks, rel)
+                except core.PatchError:
+                    pass
+
+    seen = {mod.id}
+    for r in _names(meta_of(mod), 'requires'):
+        add(r, seen)
+    return out
+
+
 def check_mod(mgr, mod):
     """[(level, message)]: what would go wrong in game, what is suspicious, and what the mod does."""
     out = []
@@ -338,7 +371,8 @@ def check_mod(mgr, mod):
             if unknown:
                 report(WARN, f'lang/{lf}: {len(unknown)} message id(s) the game does not have, e.g. "{unknown[0]}"')
 
-    # code: the mod's source files, then its patches one after another, as a build puts them on
+    # code: the mod's source files, then its patches one after another, as a build puts them on, over the mods it requires
+    under = _required_source(mgr, mod)
     mine = {rel: core.read_text(os.path.join(mod.source_dir, *rel.split('/'))) for rel in mod.source_files()}
     for pf in mod.patch_files():
         name = os.path.basename(pf)
@@ -357,7 +391,7 @@ def check_mod(mgr, mod):
                 mine[rel] = None
                 continue
             new_file = core.strip_prefix(old) is None
-            text = '' if new_file else mine[rel] if rel in mine else clean_source(mgr, rel)
+            text = '' if new_file else mine[rel] if rel in mine else under[rel] if rel in under else clean_source(mgr, rel)
             if text is None:
                 report(ERROR, f'patches/{name}: changes {rel}, which is not in the game\'s source')
                 continue
