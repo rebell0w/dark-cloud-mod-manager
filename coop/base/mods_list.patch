@@ -1,0 +1,647 @@
+--- /dev/null
++++ b/port/src/coop/coop_mods.cpp
+@@ -0,0 +1,295 @@
++#include "coop/game_ns.hpp"
++#include "coop/coop_mods.hpp"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <utility>
++#include <cstdio>
++#include <cstring>
++
++#include <SDL3/SDL.h>
++
++#include "common.h"
++#include "coop/coop.hpp"
++#include "coop/coop_state.hpp"
++#include "coop/netplay_socket.hpp"
++#include "mglib.hpp"
++#include "rect.hpp"
++#include "snd.hpp"
++#include "text/caption_text.hpp"
++
++namespace coop::mods {
++namespace {
++
++struct Mod {
++    std::string name;
++    std::string version;
++};
++using List = std::vector<Mod>;
++
++constexpr std::uint32_t kMagic = 0x44434D4D; // "MMCD"
++constexpr std::size_t   kMost = 1100;        // one datagram, under a home line's packet size
++constexpr std::size_t   kMostMods = 100;
++constexpr int           kLines = 17; // on a page
++
++List g_host;         // the last refusing host's
++bool g_host_cut = false; // its list did not fit the datagram: a mod missing from it says nothing
++std::chrono::steady_clock::time_point g_host_at{};
++COOP_LOCAL(g_host, "the refusing host's mod list, shown on this copy's title");
++COOP_LOCAL(g_host_cut, "the refusing host's mod list, shown on this copy's title");
++COOP_LOCAL(g_host_at, "the refusing host's mod list, shown on this copy's title");
++std::chrono::steady_clock::time_point g_waits_from{};
++COOP_LOCAL(g_waits_from, "since when a refused join waits for the host's mod list");
++
++std::string   g_offer; // the refusing host's version, to download; "" when there is none to offer
++std::uint32_t g_offer_content = 0;
++bool          g_open = false; // the title opens the MODS page by itself, once a refusal
++std::chrono::steady_clock::time_point g_asked_at{};
++COOP_LOCAL(g_offer, "the refusing host's version, offered on this copy's title");
++COOP_LOCAL(g_offer_content, "the refusing host's version, offered on this copy's title");
++COOP_LOCAL(g_open, "the refusing host's version, offered on this copy's title");
++COOP_LOCAL(g_asked_at, "the refusing host's version, offered on this copy's title");
++
++bool Asked() {
++    return std::chrono::steady_clock::now() - g_asked_at < std::chrono::seconds(10);
++}
++
++const List &Own() {
++    COOP_LOCAL_FN(cache) static const List list = [] {
++        List out = {
++#if __has_include("coop/coop_mods_list.inc")
++#include "coop/coop_mods_list.inc"
++#endif
++        };
++        const std::string spec = TestEnv("DC_COOP_TEST_MODS") != nullptr ? TestEnv("DC_COOP_TEST_MODS") : "";
++
++        for (std::size_t from = 0; from < spec.size();) {
++            const std::size_t end = std::min(spec.find(',', from), spec.size());
++            const std::string item = spec.substr(from, end - from);
++            const std::size_t eq = std::min(item.find('='), item.size());
++            const std::string version = eq < item.size() ? item.substr(eq + 1) : "";
++
++            for (Mod &mod : out) {
++                if (mod.name == item.substr(0, eq)) {
++                    mod.version = version;
++                }
++            }
++            if (version.empty()) {
++                std::erase_if(out, [&](const Mod &mod) { return mod.name == item.substr(0, eq); });
++            }
++            from = end + 1;
++        }
++        return out;
++    }();
++    return list;
++}
++
++const Mod *Find(const List &list, const std::string &name) {
++    const auto at = std::ranges::find(list, name, &Mod::name);
++    return at != list.end() ? &*at : nullptr;
++}
++
++// What this copy lacks first, then other versions, then what only it has.
++std::vector<std::string> Differences() {
++    std::vector<std::string> out;
++
++    if (g_host.empty()) {
++        return out;
++    }
++    for (const Mod &mod : g_host) {
++        if (Find(Own(), mod.name) == nullptr) {
++            out.push_back("You need " + mod.name + " " + mod.version);
++        }
++    }
++    for (const Mod &mod : g_host) {
++        if (const Mod *own = Find(Own(), mod.name); own != nullptr && own->version != mod.version) {
++            out.push_back(mod.name + ": the host has " + mod.version + ", you have " + own->version);
++        }
++    }
++    for (const Mod &mod : Own()) {
++        if (!g_host_cut && Find(g_host, mod.name) == nullptr) {
++            out.push_back("The host doesn't have " + mod.name + " " + mod.version);
++        }
++    }
++    return out;
++}
++
++std::vector<std::string> Lines() {
++    std::vector<std::string> out = Differences();
++
++    if (!out.empty() || !g_offer.empty()) {
++        out.insert(out.begin(), out.empty() ? "The last host has another version of this game." : "The last host's mods are not the same as yours:");
++        out.push_back(g_offer.empty() ? "Get the host's co-op download, and you both have the same mods."
++                                      : "Press Cross to download the host's version, " + g_offer + ". Your saves stay.");
++        out.push_back("");
++        out.push_back("Your mods:");
++    }
++    for (const Mod &mod : Own()) {
++        out.push_back(mod.name + "  " + mod.version);
++    }
++    if (Own().empty()) {
++        out.push_back("No mods in this game");
++    }
++    return out;
++}
++
++void Line(const std::string &text, float y, float height, const dc::text::caption::LineStyle &style) {
++    dc::text::caption::LineBounds bounds;
++
++    if (text.empty()) {
++        return;
++    }
++    dc::text::caption::DrawLine(text, -1000.0f, y, height, 1.0f, 520.0f, style, 0.0f, 1.0f, &bounds); // measured off screen
++    dc::text::caption::DrawLine(text, 60.0f - 1000.0f - bounds.left, y, height, 1.0f, 520.0f, style, 1.0f, 1.0f, nullptr);
++}
++
++} // namespace
++
++void SendBack() {
++    std::string out(reinterpret_cast<const char *>(&kMagic), sizeof kMagic);
++
++    out += '\0'; // whether mods were left out
++    for (const Mod &mod : Own()) {
++        const std::string line = mod.name + '\t' + mod.version + '\n';
++
++        if (out.size() + line.size() > kMost) {
++            out[sizeof kMagic] = 1;
++            break;
++        }
++        out += line;
++    }
++    NetSocketSendBack(out.data(), out.size());
++}
++
++bool Receive(std::uint32_t magic, const void *data, int size, bool joining) {
++    if (magic != kMagic) {
++        return false;
++    }
++    if (!joining || size <= (int) sizeof kMagic + 1 || size > (int) kMost) {
++        return true;
++    }
++    const std::string text(static_cast<const char *>(data) + sizeof kMagic + 1, (std::size_t) size - sizeof kMagic - 1);
++    List              list;
++
++    // (anyone's bytes: plain letters only, and no more than a screen can hold)
++    if (!std::ranges::all_of(text, [](char c) { return c == '\t' || c == '\n' || (c >= ' ' && c <= '~'); })) {
++        return true;
++    }
++    for (std::size_t from = 0; from < text.size() && list.size() < kMostMods;) {
++        const std::size_t end = std::min(text.find('\n', from), text.size());
++        const std::string line = text.substr(from, end - from);
++        const std::size_t tab = line.find('\t');
++
++        if (tab == std::string::npos || tab == 0) {
++            return true;
++        }
++        list.push_back({line.substr(0, std::min<std::size_t>(tab, 40)), line.substr(tab + 1, 16)});
++        from = end + 1;
++    }
++    g_host = std::move(list);
++    g_host_cut = static_cast<const char *>(data)[sizeof kMagic] != 0;
++    g_host_at = std::chrono::steady_clock::now();
++    return true;
++}
++
++bool AwaitList() {
++    const auto now = std::chrono::steady_clock::now();
++
++    if (now - g_host_at < std::chrono::seconds(10)) {
++        return false;
++    }
++    if (now - g_waits_from > std::chrono::seconds(10)) {
++        g_waits_from = now;
++    }
++    return now - g_waits_from < std::chrono::seconds(3);
++}
++
++std::string Refusal() {
++    if (std::chrono::steady_clock::now() - g_host_at > std::chrono::seconds(10)) {
++        return "";
++    }
++    const std::vector<std::string> all = Differences();
++
++    for (const std::string &line : all) {
++        std::fprintf(stderr, "mods: %s\n", line.c_str());
++    }
++    if (all.empty()) {
++        return "";
++    }
++    return all[0] + (all.size() > 1 ? " (and " + std::to_string(all.size() - 1) + " more)" : "") + ". See MULTIPLAYER > MODS";
++}
++
++int Pages() {
++    return std::max(1, ((int) Lines().size() + kLines - 1) / kLines);
++}
++
++void Draw(int page) {
++    static const spRGBA           kBand = {0x00, 0x00, 0x00, 0x70};
++    const std::vector<std::string> lines = Lines();
++    dc::text::caption::LineStyle   style;
++
++    style.status_font = true;
++    style.edge_width = 1.5f;
++    set2DSpriteC4(Vif1Packet, CRect_i_(40, 28, 560, 404), (spRGBA *) &kBand, (spRGBA *) &kBand, (spRGBA *) &kBand, (spRGBA *) &kBand);
++    Line("MODS   page " + std::to_string(page + 1) + " of " + std::to_string(Pages()), 40.0f, 14.0f, style);
++    for (int i = 0; i < kLines && page * kLines + i < (int) lines.size(); i++) {
++        Line(lines[(std::size_t) (page * kLines + i)], 72.0f + 20.5f * (float) i, 10.0f, style);
++    }
++}
++
++void HostIs(const char *release, std::size_t size, std::uint32_t content) {
++    const std::string version(release, strnlen(release, size));
++
++    g_offer.clear();
++    g_asked_at = {};
++    // (anyone's bytes, and they go on a command line: digits and dots alone; only a modded host sends a list)
++    if (!version.empty() && std::ranges::all_of(version, [](char c) { return c == '.' || (c >= '0' && c <= '9'); }) && content != 0 &&
++        std::chrono::steady_clock::now() - g_host_at < std::chrono::seconds(10) && UpdaterThere()) {
++        g_offer = version;
++        g_offer_content = content;
++        g_open = true;
++        std::fprintf(stderr, "mods: the host's version %s (%08x) can be downloaded\n", version.c_str(), (unsigned) content);
++    }
++}
++
++bool TakeOpen() {
++    return std::exchange(g_open, false);
++}
++
++bool Offer() {
++    return !g_offer.empty();
++}
++
++const char *Hint() {
++    return g_offer.empty() ? "Left/Right: page   Circle: back"
++           : Asked()       ? "The game closes, downloads it and starts again. Cross: yes   Circle: no"
++                           : "Cross: download the host's version   Left/Right: page   Circle: back";
++}
++
++void NotNow() {
++    g_asked_at = {};
++}
++
++void Download() {
++    if (!Asked()) {
++        g_asked_at = std::chrono::steady_clock::now();
++        std::fprintf(stderr, "mods: download %s? (Cross again)\n", g_offer.c_str());
++        return;
++    }
++    if (!UpdaterStart(g_offer, g_offer_content)) {
++        std::fprintf(stderr, "mods: the download could not start\n");
++        NotNow();
++        return;
++    }
++    std::fprintf(stderr, "mods: downloading %s: this copy closes\n", g_offer.c_str());
++    SDL_Event quit{};
++    quit.type = SDL_EVENT_QUIT;
++    SDL_PushEvent(&quit);
++}
++
++bool TestOther() {
++    return TestEnv("DC_COOP_TEST_MODS") != nullptr;
++}
++
++} // namespace coop::mods
+--- /dev/null
++++ b/port/src/coop/coop_mods.hpp
+@@ -0,0 +1,42 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++// Modded co-op: the mods this copy was built with, and, when a host refuses this copy, how the host's differ. The build's list
++// is coop_mods_list.inc (ModManager\dccoop.py writes it); the host sends its own just before the Hello that refuses.
++namespace coop::mods {
++
++// The host's list to whoever the last datagram came from (NetplayAnswerRefusal).
++void SendBack();
++// A datagram of that kind, taken by a copy that is joining; true when it was one.
++bool Receive(std::uint32_t magic, const void *data, int size, bool joining);
++// A refused join holds on a moment for the host's list: a host already aimed at this copy says its plain Hello first, and one of
++// an older build never sends a list.
++bool AwaitList();
++// What differs from the host heard just now, in one line for the title's note; "" when nothing differs or no list came.
++std::string Refusal();
++
++// The title's MODS page (MULTIPLAYER > MODS).
++int  Pages();
++void Draw(int page);
++
++// The refusing host's version and build (its Hello's): offered as a download when this copy can do that (launcher\update.ps1).
++void HostIs(const char *release, std::size_t size, std::uint32_t content);
++// The MODS page's download: opened by itself once (TakeOpen), Cross asks and then starts it, closing the game (Download).
++bool        TakeOpen();
++bool        Offer();
++const char *Hint();
++void        NotNow();
++void        Download();
++// launcher\update.ps1 of this copy's folder (coop_mods_update.cpp: Windows' headers and the game's do not go together).
++bool UpdaterThere();
++bool UpdaterStart(const std::string &version, std::uint32_t content);
++
++// Test hook (DC_COOP_TEST_MODS="Weather=0.1,Open World="): this copy says these versions ("" leaves the mod out), and its
++// build is another one.
++bool TestOther();
++
++} // namespace coop::mods
+--- /dev/null
++++ b/port/src/coop/coop_mods_update.cpp
+@@ -0,0 +1,56 @@
++#include "coop/coop_mods.hpp"
++
++#if defined(_WIN32)
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++
++#include <filesystem>
++#endif
++
++namespace coop::mods {
++
++#if defined(_WIN32)
++namespace {
++
++// (<mod>\game\darkcloud.exe)
++std::filesystem::path Updater() {
++    wchar_t     exe[1024];
++    const DWORD n = GetModuleFileNameW(nullptr, exe, 1024);
++
++    return n == 0 || n >= 1024 ? std::filesystem::path() : std::filesystem::path(exe).parent_path().parent_path() / "launcher" / "update.ps1";
++}
++
++} // namespace
++
++bool UpdaterThere() {
++    std::error_code error;
++    return std::filesystem::exists(Updater(), error);
++}
++
++bool UpdaterStart(const std::string &version, std::uint32_t content) {
++    wchar_t hex[9];
++    wsprintfW(hex, L"%08x", (unsigned) content);
++    std::wstring        line = L"powershell -NoProfile -ExecutionPolicy Bypass -File \"" + Updater().wstring() + L"\" -Version " +
++                               std::wstring(version.begin(), version.end()) + L" -Content " + hex;
++    STARTUPINFOW        start{};
++    PROCESS_INFORMATION process{};
++
++    start.cb = sizeof start;
++    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE, nullptr, nullptr, &start, &process)) {
++        return false;
++    }
++    CloseHandle(process.hThread);
++    CloseHandle(process.hProcess);
++    return true;
++}
++#else
++bool UpdaterThere() {
++    return false;
++}
++
++bool UpdaterStart(const std::string &, std::uint32_t) {
++    return false;
++}
++#endif
++
++} // namespace coop::mods
+--- a/port/src/coop/netplay_hello.cpp
++++ b/port/src/coop/netplay_hello.cpp
+@@ -1,5 +1,6 @@
+ #include "coop/game_ns.hpp"
+ #include "coop/netplay_hello.hpp"
++#include "coop/coop_mods.hpp"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -374,7 +375,7 @@ NetplayHello NetplayHelloMake(int player, int delay, std::uint32_t session, bool
+     std::snprintf(hello.release, sizeof hello.release, "%s", NetplayHelloRelease()); // version-scheme
+     // coop-buildid: a copy with a version proves its build by it and reads no exe bytes (the FNV over the 106 MB dev exe took
+     // about 100 ms, measured 2026-11-03); one without (built without build\BuildVersion.ps1) sends the bytes' hash.
+-    hello.version = Version().id;
++    hello.version = Version().id ^ (coop::mods::TestOther() ? 1u : 0u);
+     hello.build = hello.version != 0 ? 0 : BuildHash();
+     hello.version_content = Version().content8;
+     hello.version_chronicle = Version().chronicle8;
+--- a/port/src/coop/netplay_link.cpp
++++ b/port/src/coop/netplay_link.cpp
+@@ -2,6 +2,7 @@
+ // (R0, Jep 11-26: out of netplay.cpp, no behaviour change.)
+ #include "coop/coop_opener.hpp" // coop-v03pt2-chests2: PresentPlayerGone
+ #include "coop/netplay_internal.hpp"
++#include "coop/coop_mods.hpp" // modded co-op: which mods differ
+ #include "coop/coop_state.hpp"
+ #include "platform/load_work_profile.hpp" // pre6-hitches: span_done
+ 
+@@ -320,7 +321,12 @@ void JoinRefusedHere(const std::string &refusal) {
+     if (g_link.player.host() || g_link.up || NetplayMutated("join_refusal_quiet")) {
+         return;
+     }
+-    const std::string note = "Can't join: " + refusal;
++    const std::string mods = coop::mods::Refusal();
++
++    if (!HandedWindow()) {
++        coop::mods::HostIs(LinkPeer().peer_hello.release, sizeof LinkPeer().peer_hello.release, LinkPeer().peer_hello.version_content);
++    }
++    const std::string note = "Can't join: " + (mods.empty() ? refusal : mods);
+ 
+     JoinGiveUp("refused by the host's game", note.c_str());
+     if (HandedWindow() && g_links_up == 0 && g_sessions_over == 0 && !NetplayMutated("refused_seat_plays")) {
+@@ -1562,7 +1568,7 @@ void Listen() {
+             const NetplayHello mine = HelloMake(false);
+             const std::string  refusal = NetplayHelloCompare(mine, LinkPeer().peer_hello);
+ 
+-            if (!refusal.empty() && !NetplayHelloSettingsOnly(mine, LinkPeer().peer_hello)) {
++            if (!refusal.empty() && !NetplayHelloSettingsOnly(mine, LinkPeer().peer_hello) && !coop::mods::AwaitList()) {
+                 JoinRefusedHere(refusal);
+             }
+         }
+--- a/port/src/coop/netplay_wire.cpp
++++ b/port/src/coop/netplay_wire.cpp
+@@ -1,6 +1,7 @@
+ // netplay_wire.cpp: the tick packets: seats and copies, Send, the acks and slack, Receive and ReceivePass.
+ // (R0, Jep 11-26: out of netplay.cpp, no behaviour change.)
+ #include "coop/netplay_internal.hpp"
++#include "coop/coop_mods.hpp" // modded co-op: which mods differ
+ #include "coop/coop_state.hpp" // R2: COOP_LOCAL
+ 
+ namespace {
+@@ -1673,6 +1674,7 @@ void NetplayAnswerRefusal(const char *say) {
+         said = sender;
+         std::fprintf(stderr, "%s [%s]\n", say, sender.c_str());
+     }
++    coop::mods::SendBack(); // (before the Hello: the joiner gives up on that)
+     NetplayHello hello = HelloMake(false);
+ 
+     hello.player = 1;
+@@ -1979,6 +1981,9 @@ void ReceivePass(std::chrono::steady_clock::time_point pass_from) {
+         if (coop::lobby::Receive(magic, buffer, got)) {
+             continue;
+         }
++        if (coop::mods::Receive(magic, buffer, got, !g_link.player.host() && !g_link.up)) {
++            continue;
++        }
+ 
+         // coop-v03pt2-g13c (G13, HIGH: "any player 3-6 quitting drops player 2"): the host read every datagram from a sender the socket does not
+         // know as peer 0's, player 2's (the one peer a link had before the star). A player 3-6 closing its game says its Leave (the star lets it
+--- a/port/src/title/title_mpmenu.cpp
++++ b/port/src/title/title_mpmenu.cpp
+@@ -12,6 +12,7 @@
+ #include "common.h"
+ #include "coop/coop.hpp"
+ #include "coop/coop_lobby.hpp" // coop-lobby
++#include "coop/coop_mods.hpp"  // modded co-op: MULTIPLAYER > MODS
+ #include "coop/coop_lobby_models.hpp" // coop-lobbymodels: the dev hook (DC_LOBBY_MODELS_DEMO)
+ #include "coop/netplay.hpp"
+ #include "coop/netplay_steam.hpp"
+@@ -46,6 +47,7 @@ enum Level {
+     kMulti, // Host, Join (Local too under the separate shape)
+     kWay,   // IP, Code, Steam (under Join)
+     kStart,   // Start, Continue (the main menu's New Game and Load), then the lobby
++    kMods,    // modded co-op: the mods in this game, and what the last host that refused has otherwise
+     kFriends, // Join > Steam: the Steam friends hosting, one picked before the join goes in (coop-lobbysteam)
+ };
+ enum Way { kIp, kCode, kSteam, kLocal };
+@@ -90,10 +92,16 @@ const char *Side() {
+ 
+ // The level's choices; then Back, its last row (Jep, 2026-10-30: back as a row again now no level has more than three).
+ // DC_TITLE_MP_MUTATE=no_back_row (the test's twin): no Back row, as before.
++bool IsMods(int row) {
++    return g_level == kMulti && row == 2 && coop::lobby::Local() != coop::lobby::LocalShape::Separate; // (with LOCAL the level is full)
++}
++
+ int Choices() {
+     switch (g_level) {
+         case kMulti:
+-            return coop::lobby::Local() == coop::lobby::LocalShape::Separate ? 3 : 2;
++            return 3;
++        case kMods:
++            return 0;
+         case kWay:
+             return 3;
+         case kStart:
+@@ -122,7 +130,7 @@ std::string Word(int row) {
+     }
+     switch (g_level) {
+         case kMulti:
+-            return kMultiWords[row];
++            return IsMods(row) ? "MODS" : kMultiWords[row];
+         case kWay:
+             return kWayWords[row];
+         case kStart:
+@@ -153,6 +161,8 @@ std::string LevelName() {
+     switch (g_level) {
+         case kMulti:
+             return "Multi-player";
++        case kMods:
++            return "Mods";
+         case kWay:
+             return Side();
+         case kStart:
+@@ -202,6 +212,10 @@ void Back() {
+         case kWay:
+             Go(kMulti, g_side - 1);
+             break;
++        case kMods:
++            coop::mods::NotNow();
++            Go(kMulti, 2);
++            break;
+         case kFriends:
+             // (Steam goes with the list: no Spacewar on this player's profile while it looks for nobody)
+             NetSteamJoinPick(0);
+@@ -222,6 +236,11 @@ void Back() {
+ 
+ // Returns whether the game starts (Start or Continue under Host): the title then goes as its New Game or Load does.
+ bool Choose() {
++    if (g_level == kMods && coop::mods::Offer()) {
++        TiPlayVolSE(MIDI_PORT_SE_DEFAULT, 38, 20, 1.0f);
++        coop::mods::Download();
++        return false;
++    }
+     if (IsBack(g_row)) {
+         Back();
+         return false;
+@@ -234,6 +253,12 @@ bool Choose() {
+     }
+     TiPlayVolSE(MIDI_PORT_SE_DEFAULT, 38, 20, 1.0f);
+ 
++    if (IsMods(g_row)) {
++        g_page = 0;
++        Go(kMods, 0);
++        return false;
++    }
++
+     switch (g_level) {
+         case kMulti:
+             if (g_row == 2) {
+@@ -301,6 +326,7 @@ bool Choose() {
+                 NetplayTitleNatSteam(2);
+             }
+             break;
++        case kMods: // (its one row is Back)
+         case kTop:
+             break;
+     }
+@@ -420,7 +446,7 @@ const char *RowHint() {
+     }
+     switch (g_level) {
+         case kMulti:
+-            return g_row == 0 ? "Host a game: friends join your lobby" : g_row == 1 ? "Join a friend's game" : "Every player on this PC";
++            return IsMods(g_row) ? "The mods in this game, and what a host has that you don't" : g_row == 0 ? "Host a game: friends join your lobby" : g_row == 1 ? "Join a friend's game" : "Every player on this PC";
+         case kWay:
+             switch (g_row) {
+                 case kIp:
+@@ -449,6 +475,7 @@ const char *RowHint() {
+             }
+             return hint.c_str();
+         }
++        case kMods:
+         case kStart:
+         case kTop:
+             break;
+@@ -643,6 +670,13 @@ bool TitleMpOpen() {
+         Go(kFriends, 0);
+     }
+ 
++    // modded co-op: a host with other mods refused this copy: what differs, and its version to download
++    if (TitleMpShown() && coop::mods::TakeOpen()) {
++        g_side = 2;
++        g_page = 0;
++        Go(kMods, 0);
++    }
++
+     return g_level != kTop;
+ }
+ 
+@@ -675,6 +709,9 @@ bool TitleMpStep(int pointer_row, bool pointer_confirm, bool pointer_back) {
+     } else if (GamePad.Down(PAD_DOWN)) {
+         TiPlayVolSE(MIDI_PORT_UNK_D, 122, 24, 1.0f);
+         Go(g_level, (g_row + 1) % Count());
++    } else if (g_level == kMods && (GamePad.Down(PAD_LEFT) || GamePad.Down(PAD_RIGHT))) {
++        g_page = std::clamp(g_page + (GamePad.Down(PAD_LEFT) ? -1 : 1), 0, coop::mods::Pages() - 1);
++        TiPlayVolSE(MIDI_PORT_UNK_D, 122, 24, 1.0f);
+     } else if (g_level == kFriends && (GamePad.Down(PAD_LEFT) || GamePad.Down(PAD_RIGHT))) {
+         Page(GamePad.Down(PAD_LEFT) ? -1 : 1);
+     } else if (GamePad.Down(PAD_START) || GamePad.Down(PAD_CROSS) || pointer_confirm) {
+@@ -689,13 +726,16 @@ bool TitleMpStep(int pointer_row, bool pointer_confirm, bool pointer_back) {
+ void TitleMpDraw(int selected_alpha, int other_alpha, int fade, bool hint) {
+     // coop-lobbymodels: DC_LOBBY_MODELS_DEMO, six wells over the menu (dev hook); coop-lobbycards3: no rows under them, as under the lobby
+     const bool demo = coop::lobbymodels::DemoDraw(fade);
+-    g_covered = demo;
++    g_covered = demo || g_level == kMods;
+     // (the Multi-player row itself is one of the title menu's rows: title::menu::Draw)
+     if (!TitleMpShown() || g_level == kTop || demo) {
+         return;
+     }
+ 
+-    for (int row = 0; row < Count(); row++) {
++    if (g_level == kMods) {
++        coop::mods::Draw(g_page);
++    }
++    for (int row = 0; row < (g_level == kMods ? 0 : Count()); row++) {
+         const bool chosen = row == g_row;
+         coop::lobby::TitleRowDrawn(row); // (coop-lobbycards2 test hook DC_LOBBY_TEST_WELLS)
+         // A row not built yet at half its alpha.
+@@ -748,6 +788,7 @@ void TitleMpDraw(int selected_alpha, int other_alpha, int fade, bool hint) {
+         }
+         dc::text::caption::DrawLine(note[0] != '\0' ? note : RowHint(), 320.0f, NetplayTitleNoticeY(0), 10.0f, 1.0f, 560.0f, style, 1.0f, 1.0f, nullptr);
+         dc::text::caption::DrawLine(g_level == kFriends && Pages() > 1 ? "Cross: join   Circle: back   Left/Right: more friends"
++                          : g_level == kMods                 ? coop::mods::Hint()
+                           : g_level == kFriends              ? "Cross: join   Circle: back"
+                                                              : "Cross: choose   Circle: back",
+                           320.0f,

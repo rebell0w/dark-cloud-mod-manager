@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Dark Cloud Avatar Creator</title>
+<style>
+  :root { --bg:#1e2024; --panel:#272a30; --panel2:#30343b; --line:#3d424b; --text:#d9dde3; --dim:#9aa2af;
+          --accent:#e0a84a; --blue:#6ea8e6; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--text); font:13px/1.35 "Segoe UI",system-ui,sans-serif; overflow:hidden; }
+  #app { display:grid; height:100%; grid-template-rows:44px 1fr 72px; grid-template-columns:minmax(300px,30%) 1fr 270px;
+         grid-template-areas:"top top top" "left view right" "left log right"; }
+  #top { grid-area:top; display:flex; align-items:center; gap:8px; padding:0 10px; background:var(--panel); border-bottom:1px solid var(--line); }
+  #top .title { font-weight:600; color:var(--accent); margin-right:8px; white-space:nowrap; }
+  select,input,button { font:inherit; color:var(--text); background:var(--panel2); border:1px solid var(--line); border-radius:4px; padding:4px 8px; }
+  button { cursor:pointer; } button:hover { border-color:var(--accent); }
+  :focus-visible { outline:2px solid var(--blue); outline-offset:1px; }
+  button.primary { background:#3a3220; border-color:#7a6230; }
+  button.go { background:#203a2a; border-color:#2f7a4a; }
+  button:disabled { opacity:.45; cursor:default; }
+  .sep { width:1px; height:24px; background:var(--line); margin:0 4px; }
+  #left { grid-area:left; background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; }
+  #tabs { display:flex; flex-wrap:wrap; gap:4px; padding:8px; border-bottom:1px solid var(--line); }
+  #tabs button[aria-selected=true] { background:#3a3220; border-color:var(--accent); color:#fff; }
+  #filter { margin:8px 8px 0; }
+  #grid { flex:1; overflow:auto; padding:8px; display:grid; grid-template-columns:repeat(auto-fill,minmax(92px,1fr)); gap:6px; align-content:start; grid-auto-rows:max-content; }
+  .part { padding:0 0 4px; display:flex; flex-direction:column; align-items:center; overflow:hidden; font-size:11px; line-height:1.2; text-align:center; }
+  .part img, .part .none { width:100%; aspect-ratio:1; display:block; }
+  .part .none { display:grid; place-items:center; color:var(--dim); font-size:13px; }
+  .part[aria-pressed=true] { border-color:var(--accent); background:#3a3220; }
+  .part span { padding:3px 3px 0; }
+  #right { grid-area:right; background:var(--panel); border-left:1px solid var(--line); overflow:auto; padding:0 10px 10px; }
+  h3 { margin:12px 0 6px; font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:var(--dim); font-weight:600; }
+  .ctl { display:grid; grid-template-columns:84px 1fr 26px; gap:6px; align-items:center; margin:4px 0; }
+  .ctl input[type=range] { width:100%; padding:0; accent-color:var(--accent); }
+  .ctl input[type=color] { width:100%; height:26px; padding:2px; }
+  .ctl button { padding:2px 0; color:var(--dim); }
+  .row { display:flex; gap:6px; align-items:center; margin:6px 0; }
+  .row > select, .row > input { flex:1; min-width:0; }
+  .help { color:var(--dim); font-size:12px; }
+  textarea { width:100%; resize:vertical; font:inherit; color:var(--text); background:var(--panel2); border:1px solid var(--line); border-radius:4px; padding:4px 8px; }
+  summary { cursor:pointer; margin:8px 0; color:var(--dim); }
+  #view { grid-area:view; position:relative; min-width:0; min-height:0; }
+  #view canvas { position:absolute; inset:0; width:100%; height:100%; display:block; }
+  #log { grid-area:log; background:#17191c; border-top:1px solid var(--line); padding:6px 10px; overflow:auto; font:12px Consolas,monospace; color:#aeb6c2; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "/static/three.module.min.js", "three/addons/": "/static/addons/" } }
+</script>
+</head>
+<body>
+<div id="app">
+  <div id="top">
+    <span class="title">Avatar Creator</span>
+    <input id="name" aria-label="Avatar name" value="My Avatar" maxlength="40" size="16">
+    <button id="save" class="primary" title="Keep this avatar (and its .glb) in the avatars folder">Save</button>
+    <select id="saved" aria-label="Open a saved avatar"><option value="">Open saved…</option></select>
+    <div class="sep"></div>
+    <button id="random" disabled>🎲 Random</button>
+    <button id="undo" title="Undo (Ctrl+Z)">↶ Undo</button>
+    <div style="flex:1"></div>
+    <label for="anim">Motion</label><select id="anim"></select>
+  </div>
+  <div id="left">
+    <div id="tabs" role="tablist"></div>
+    <input id="filter" placeholder="Filter by character or town" aria-label="Filter parts">
+    <div id="grid"></div>
+  </div>
+  <div id="view"></div>
+  <div id="right">
+    <h3>Colours</h3><div id="colors"></div>
+    <h3>Body shape</h3><div id="shape"></div>
+    <h3 id="fitTitle">Fit</h3><div id="fit"></div>
+    <h3>Put in the game</h3>
+    <textarea id="lines" rows="3" maxlength="600" aria-label="What they say" placeholder="What they say when you talk to them, one line at a time."></textarea>
+    <div class="row"><button id="person" class="go" style="flex:1">Let them live in my towns</button></div>
+    <div class="row"><button id="outfit" class="go" style="flex:1">Make it an outfit for Toan</button></div>
+    <div class="row"><button id="remove" style="flex:1" hidden>Take this avatar out of the game</button></div>
+    <div class="help">Turn on the Avatars mod in the Mod Manager and press Build &amp; Play once. In a town press F7 (or hold the
+      left stick in) to place them or to change clothes.</div>
+    <div class="help" id="inGame"></div>
+    <details><summary>Replace a character instead</summary>
+      <div class="row"><select id="target" aria-label="Character to replace"></select></div>
+      <div class="row"><button id="swap" class="go" style="flex:1">Replace this character</button></div>
+      <div class="help">Uses the Model Swap mod, everywhere in the game. Take it off again in the Mod Manager's Model Swap tab.</div>
+    </details>
+  </div>
+  <div id="log" role="log"></div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const $ = id => document.getElementById(id);
+async function api(path, body) {
+  const r = await fetch(path, body && {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText); return j;
+}
+function log(s) { const d = document.createElement('div'); d.textContent = s; $('log').append(d); $('log').scrollTop = 1e9; }
+function fail(e) { log('⚠ ' + e.message); console.error(e); }
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+// ------------------------------------------------------------ the cast, taken apart
+// Everything is kept as it stands in the T-pose, in model space: {tex, pos, nor, uv, node, w} (4 nodes + weights a point),
+// so a part of one character can be moved onto another whatever its own rig looks like.
+const loader = new GLTFLoader(), json = new Map(), people = new Map();
+let CAST = [];
+const LOWER = /^(hips|.*(leg|foot|toes))$/;
+
+function person(id) {
+  if (!people.has(id)) people.set(id, load(CAST.find(p => p.id === id)));
+  return people.get(id);
+}
+
+async function load(p) {
+  if (!json.has(p.url)) json.set(p.url, fetch(p.url).then(r => r.text()));
+  const J = JSON.parse(await json.get(p.url));
+  const mine = new Set(), todo = [...J.scenes[p.scene].nodes];
+  while (todo.length) { const i = todo.pop(); mine.add(i); todo.push(...(J.nodes[i].children || [])); }
+  J.scenes = [J.scenes[p.scene]]; J.scene = 0;
+  const names = new Set();
+  J.animations = (J.animations || []).filter(a => {
+    a.channels = a.channels.filter(c => mine.has(c.target.node));
+    a.name = (a.name || '').split('/').pop().replaceAll('_', ' ');
+    return a.channels.length > 5 && a.name && !names.has(a.name) && names.add(a.name) && names.size <= 40;
+  });
+  const g = await loader.parseAsync(JSON.stringify(J), p.url.replace(/[^/]*$/, ''));
+  const root = g.scene, node = new Map();
+  root.traverse(o => { const a = g.parser.associations.get(o); if (a?.nodes !== undefined && !node.has(a.nodes)) node.set(a.nodes, o); });
+  const index = new Map([...node].map(([i, o]) => [o, i]));
+  const T = new Map(Object.entries(p.bind).map(([i, m]) => [+i, new THREE.Matrix4().fromArray(m)]));   // every node in the T-pose
+  const pictureOf = m => {   // where its texture's file is
+    const tex = J.materials?.[g.parser.associations.get(m.material)?.materials]?.pbrMetallicRoughness?.baseColorTexture;
+    return tex && new URL(J.images[J.textures[tex.index].source].uri, new URL(p.url, location.href)).pathname;
+  };
+  const soups = {};   // slot -> [soup]
+  for (const piece of p.pieces) {
+    const o = node.get(piece.node);
+    for (const m of [o, ...o.children.filter(c => !index.has(c))]) if (m.isMesh) takeApart(p, piece, m, T.get(piece.node), index, soups, pictureOf);
+  }
+  const P = { p, root, node, T, soups, clips: g.animations, mixer: new THREE.AnimationMixer(root),
+              at: role => new THREE.Vector3().setFromMatrixPosition(T.get(p.joints[role])) };
+  // the node the head pieces ride on
+  const face = p.pieces.find(x => x.slot === 'face' && x.role) || p.pieces.find(x => x.slot && x.role);
+  const up = face && index.get(node.get(face.node).parent);
+  P.head = !face ? p.joints.head : T.has(up) ? up : face.node;
+  P.box = measure(P);
+  P.skin = p.tone || skinColour(soups.face);
+  for (const o of node.values()) for (const m of [o, ...o.children]) if (m.isMesh) m.visible = false;
+  root.traverse(o => { if (o.isMesh) o.layers.disableAll(); });
+  return P;
+}
+
+function takeApart(p, piece, m, M, index, soups, pictureOf) {
+  const g = m.geometry, at = g.attributes, N = new THREE.Matrix3().getNormalMatrix(M), v = new THREE.Vector3();
+  const idx = g.index ? g.index.array : [...Array(at.position.count).keys()];
+  const bones = m.isSkinnedMesh && m.skeleton.bones.map(b => index.get(b));
+  const of = i => bones ? [0, 1, 2, 3].map(k => [bones[at.skinIndex.getComponent(i, k)], at.skinWeight.getComponent(i, k)]) : [[piece.node, 1]];
+  const roleOf = n => piece.role || p.roles[n];
+  const into = (slot, pts, cut) => {   // a convex piece of the surface, as a fan of triangles
+    const list = soups[slot] ||= [], img = m.material.map?.image;
+    let s = list.find(s => s.img === img);
+    if (!s) list.push(s = { img, url: pictureOf(m), pos: [], nor: [], uv: [], node: [], w: [], role: {}, edge: [] });
+    for (let t = 2; t < pts.length; t++) for (const c of [pts[0], pts[t - 1], pts[t]]) {
+      if (c.level === cut) s.edge.push(s.pos.length / 3);
+      s.pos.push(...c.pos); s.nor.push(...c.nor); s.uv.push(...c.uv);
+      for (let q = 0; q < 4; q++) { const [n, w] = c.on[q] || [c.on[0][0], 0]; s.node.push(n); s.w.push(w); s.role[n] = roleOf(n) || 'spine'; }
+    }
+  };
+  const corner = i => {
+    const c = { on: of(i).filter(x => x[1] > 0), uv: at.uv ? [at.uv.getX(i), at.uv.getY(i)] : [0, 0], head: 0, low: 0 };
+    if (!c.on.length) c.on = [[of(i)[0][0], 1]];
+    c.pos = v.fromBufferAttribute(at.position, i).applyMatrix4(M).toArray(); c.nor = v.fromBufferAttribute(at.normal, i).applyMatrix3(N).normalize().toArray();
+    for (const [n, w] of c.on) { const r = roleOf(n); if (r === 'head' || (r === 'neck' && p.joints.head === p.joints.neck)) c.head += w; if (LOWER.test(r)) c.low += w; }
+    return c;
+  };
+  for (let t = 0; t < idx.length; t += 3) {
+    const tri = [0, 1, 2].map(k => corner(idx[t + k]));
+    if (piece.role) into(piece.slot || (LOWER.test(piece.role) ? 'bottom' : 'top'), tri);
+    else if (piece.slot && tri[0].head + tri[1].head + tri[2].head > 1.5) into(piece.slot, tri);
+    // the body is cut where the legs take over from the spine; 'top+' and 'bottom+' reach past the cut, for another body's other half
+    else for (const [slot, a, b, cut] of [['top', -1, .5], ['bottom', .5, 2], ['top+', .5, .9, .9], ['bottom+', .1, .5, .1]]) {
+      const c = clip(clip(tri, a, 1), b, -1); if (c.length > 2) into(slot, c, cut);
+    }
+  }
+}
+
+// the part of a polygon where 'low' is over the level (side 1) or under it (side -1)
+function clip(pts, level, side) {
+  const out = [];
+  pts.forEach((a, i) => {
+    const b = pts[(i + 1) % pts.length], ia = (a.low - level) * side >= 0, ib = (b.low - level) * side >= 0;
+    if (ia) out.push(a);
+    if (ia === ib) return;
+    const t = (level - a.low) / (b.low - a.low), mix = k => a[k].map((x, q) => x + (b[k][q] - x) * t), on = new Map();
+    for (const [c, f] of [[a, 1 - t], [b, t]]) for (const [n, w] of c.on) on.set(n, (on.get(n) || 0) + w * f);
+    out.push({ pos: mix('pos'), nor: mix('nor'), uv: mix('uv'), low: level, level, on: [...on].sort((x, y) => y[1] - x[1]).slice(0, 4) });
+  });
+  return out;
+}
+
+function measure(P) {
+  const b = new THREE.Box3(), v = new THREE.Vector3();
+  for (const s of P.soups.face || P.soups.hat || []) for (let i = 0; i < s.pos.length; i += 3) b.expandByPoint(v.fromArray(s.pos, i));
+  if (b.isEmpty()) b.setFromCenterAndSize(P.at('head'), new THREE.Vector3(1, 1, 1));
+  return { chin: b.min.y, w: b.max.x - b.min.x, x: (b.max.x + b.min.x) / 2, z: P.at('head').z, box: b };
+}
+
+// ------------------------------------------------------------ colours
+const pixels = new WeakMap();
+function pixelsOf(img) {
+  if (!pixels.has(img)) {
+    const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
+    const x = c.getContext('2d', {willReadFrequently: true}); x.drawImage(img, 0, 0);
+    pixels.set(img, x.getImageData(0, 0, c.width, c.height));
+  }
+  return pixels.get(img);
+}
+// the soup with the HD Textures mod's picture, when it is there. The last few are kept: a picture is 4 MB or more.
+const sharpened = [];
+async function sharp(s) {
+  if (!s.url) return s;
+  if (!s.hd) {
+    s.hd = fetch(s.url.replace('/data/', '/hd/')).then(r => r.ok ? r.blob() : null)
+      .then(b => b && createImageBitmap(b, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' })).then(img => img ? { ...s, img, mask: null } : s, () => s);
+    sharpened.push(s); if (sharpened.length > 24) sharpened.shift().hd = null;
+  }
+  return s.hd;
+}
+// the colour most of the face is painted with: the middle one of its skin-like points, towards the light side (beards are brown too)
+function skinColour(face) {
+  let got = [];
+  for (const s of face || []) if (s.img) {
+    const d = pixelsOf(s.img);
+    for (let t = 0; t < s.uv.length; t += 6) {
+      const u = (s.uv[t] + s.uv[t + 2] + s.uv[t + 4]) / 3, v = (s.uv[t + 1] + s.uv[t + 3] + s.uv[t + 5]) / 3;
+      const i = 4 * ((Math.floor((v - Math.floor(v)) * d.height) % d.height) * d.width + Math.floor((u - Math.floor(u)) * d.width) % d.width);
+      got.push([...d.data.slice(i, i + 3)]);
+    }
+  }
+  if (got.length < 8) return null;
+  const warm = got.filter(([r, g, b]) => r > g && g >= b && r - b > 45), skin = warm.length > got.length * .3;
+  if (skin) got = warm;
+  const c = got.sort((a, b) => a[0] + a[1] + a[2] - b[0] - b[1] - b[2])[Math.floor(got.length * (skin ? .65 : .5))];
+  return Math.max(...c) < 70 ? null : c;   // the moon people's faces are just darkness
+}
+const hex = c => '#' + c.map(v => Math.round(v).toString(16).padStart(2, '0')).join('');
+const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+
+// how much a point of a texture is skin: same tint as the face, not much darker or lighter
+function skinness(from, r, g, b) {
+  const sum = from[0] + from[1] + from[2], s = r + g + b || 1, dim = s / sum;
+  const far = Math.hypot(r / s - from[0] / sum, g / s - from[1] / sum, b / s - from[2] / sum);
+  return clamp((.06 - far) / .02, 0, 1) * clamp((dim - .3) / .15, 0, 1) * clamp((1.6 - dim) / .2, 0, 1);
+}
+// the parts of a texture worn by triangles that are mostly skin (tan cloth has skin-coloured specks too)
+function skinMask(s, from, cloth) {
+  if (s.mask) return s.mask;
+  const d = pixelsOf(s.img), W = d.width, H = d.height, c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d'); x.fillStyle = x.strokeStyle = '#fff'; x.lineWidth = Math.max(2, W / 128);
+  for (let t = 0; t < s.uv.length; t += 6) {
+    if (cloth.includes(s.role[s.node[t * 2]].replace(/^[lr]_/, ''))) continue;
+    const U = Math.floor((s.uv[t] + s.uv[t + 2] + s.uv[t + 4]) / 3), V = Math.floor((s.uv[t + 1] + s.uv[t + 3] + s.uv[t + 5]) / 3);
+    const p = [0, 2, 4].map(k => [(s.uv[t + k] - U) * W, (s.uv[t + k + 1] - V) * H]);
+    let skin = 0, all = 0;
+    for (let a = .5; a < 5; a++) for (let b = .5; a + b < 5.5; b++) {
+      const at = k => p[0][k] + (p[1][k] - p[0][k]) * a / 5.5 + (p[2][k] - p[0][k]) * b / 5.5;
+      const i = 4 * (clamp(Math.floor(at(1)), 0, H - 1) * W + clamp(Math.floor(at(0)), 0, W - 1));
+      skin += skinness(from, d.data[i], d.data[i + 1], d.data[i + 2]); all++;
+    }
+    if (skin > all * .45) { x.beginPath(); p.forEach(q => x.lineTo(...q)); x.closePath(); x.fill(); x.stroke(); }
+  }
+  return s.mask = x.getImageData(0, 0, W, H).data;
+}
+
+// skin-coloured points go to the wanted skin colour; the rest gets the slot's hue, brightness or dye
+function paint(s, from, to, look, cloth) {
+  const mask = from && to && skinMask(s, from, cloth), src = pixelsOf(s.img), c = document.createElement('canvas'); c.width = src.width; c.height = src.height;
+  const out = new ImageData(new Uint8ClampedArray(src.data), src.width, src.height), d = out.data;
+  const a = (look.hue || 0) * Math.PI / 180, cos = Math.cos(a), sin = Math.sin(a), light = look.light ?? 1;
+  const M = [.213 + cos * .787 - sin * .213, .715 - cos * .715 - sin * .715, .072 - cos * .072 + sin * .928,
+             .213 - cos * .213 + sin * .143, .715 + cos * .285 + sin * .14, .072 - cos * .072 - sin * .283,
+             .213 - cos * .213 - sin * .787, .715 - cos * .715 + sin * .715, .072 + cos * .928 + sin * .072];
+  const dye = look.dye && rgb(look.dye);
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i], g = d[i + 1], b = d[i + 2], k = mask && mask[i + 3] > 127 ? skinness(from, r, g, b) : 0;
+    let o = [r, g, b];
+    if (dye) { const l = (.3 * r + .59 * g + .11 * b) / 110; o = dye.map(v => v * l); }
+    else if (a) o = [M[0] * r + M[1] * g + M[2] * b, M[3] * r + M[4] * g + M[5] * b, M[6] * r + M[7] * g + M[8] * b];
+    for (let q = 0; q < 3; q++) d[i + q] = (1 - k) * o[q] * light + (k && k * [r, g, b][q] * to[q] / Math.max(from[q], 1));
+  }
+  c.getContext('2d').putImageData(out, 0, 0);
+  return c;
+}
+
+// ------------------------------------------------------------ the avatar
+const SLOTS = [['preset', 'Everyone'], ['face', 'Face'], ['hair', 'Hair'], ['hat', 'Headwear'], ['beard', 'Beard'], ['extra', 'Extras'], ['top', 'Outfit'], ['bottom', 'Legs']];
+const HEAD = ['face', 'hair', 'hat', 'beard'];
+const fresh = () => ({ face: null, hair: null, hat: null, beard: null, extras: [], top: null, bottom: null, skin: null,
+  look: {}, fit: {}, shape: { height: 1, build: 1, head: 1 } });
+let A = fresh(), tab = 'preset';
+const slotsOf = P => ({ has: s => !!P.soups[s], extras: Object.keys(P.soups).filter(s => s.startsWith('x:')) });
+
+function preset(P) {
+  const id = P.p.id, has = s => P.soups[s] ? id : null;
+  return { ...fresh(), face: has('face'), hair: has('hair'), hat: has('hat'), beard: has('beard'),
+           extras: slotsOf(P).extras.map(s => id + '|' + s), top: id, bottom: has('bottom') };
+}
+
+// where a joint of S goes on the body B: to B's joint, as long as B's limb is (and as wide as B's hips are)
+function jointMap(S, B, role) {
+  const s = S.at(role), b = B.at(role), next = { upper_leg: 'lower_leg', lower_leg: 'foot' }[role.slice(2)];
+  let y = 1;
+  if (next) {
+    const n = role.slice(0, 2) + next, l = s.y - S.at(n).y, m = b.y - B.at(n).y;
+    if (l > .3 && m > .3) y = clamp(m / l, .5, 2);
+  }
+  const ratio = B.waist / S.waist, k = role === 'hips' || next ? clamp(ratio, .7, 1.5) : clamp(B.p.height / S.p.height, .7, 1.4);
+  return v => v.set(b.x + (v.x - s.x) * k, b.y + (v.y - s.y) * (next ? y : clamp(k, .8, 1.25)), b.z + (v.z - s.z) * k);
+}
+
+// half the width of the body where the outfit meets the legs
+function waist(P) {
+  if (P.waist) return;
+  const y = P.at('hips').y, h = P.p.height; let w = 0;
+  for (const slot of ['bottom', 'top']) for (const s of P.soups[slot] || []) for (let i = 0; i < s.pos.length; i += 3)
+    if (Math.abs(s.pos[i + 1] - y) < h * .05 && Math.abs(s.pos[i]) < h * .3) w = Math.max(w, Math.abs(s.pos[i]));
+  P.waist = w || h * .1;
+}
+
+async function assemble(a, hd) {
+  const B = await person(a.top), want = [['top', a.top], ['bottom', a.bottom], ...HEAD.map(s => [s, a[s]]), ...a.extras.map(e => e.split('|').reverse()),
+    ...(a.top === a.bottom ? [] : [['top+', a.top], ['bottom+', a.bottom]])];
+  const parts = [];
+  for (const [slot, id] of want) if (id) { const S = await person(id); if (S.soups[slot]) parts.push({ slot, S }); }
+  const F = a.face ? await person(a.face) : B;
+  [B, ...parts.map(x => x.S)].forEach(waist);
+  const big = S => { const r = B.p.height / S.p.height; return r > .6 && r < 1.65 ? 1 : r; };   // a giant's face on a villager
+  const head = S => {   // S's head pieces onto B's neck, hats and hair sized for the face that wears them
+    const k = S === F ? big(F) : clamp(F.box.w / S.box.w, .85, 1.25) * big(F);
+    const c = new THREE.Vector3(B.box.x, B.box.chin, B.box.z);
+    return (v, slot) => {
+      const f = a.fit[slot] || {}, n = k * (f.size ?? 1), u = B.p.height / 100, H = a.shape.head;
+      v.set((v.x - S.box.x) * n, (v.y - S.box.chin) * k, (v.z - S.box.z) * n);
+      if (f.size) { const m = (S.box.box.max.y - S.box.chin) * k * .6; v.y = m + (v.y - m) * f.size; }
+      const g = slot !== 'face' && a.fit.face || {};   // the hair and hat go along with the face
+      v.y += ((f.up || 0) + (g.up || 0)) * u; v.z += ((f.out || 0) + (g.out || 0)) * u;
+      return v.set(v.x * H / a.shape.build, v.y * H, v.z * H / a.shape.build).add(c);
+    };
+  };
+  const skin = a.skin ? rgb(a.skin) : F.skin, out = [], v = new THREE.Vector3(), q = new THREE.Vector3(), sum = new THREE.Vector3();
+  for (const { slot, S } of parts) {
+    const onHead = !/^(top|bottom)/.test(slot), put = onHead && head(S), maps = {};
+    for (const low of S.soups[slot]) {
+      const s = hd ? await sharp(low) : low;
+      const pos = new Float32Array(s.pos.length), node = [], role = [];
+      for (let i = 0, n = s.pos.length / 3; i < n; i++) {
+        v.fromArray(s.pos, i * 3);
+        if (onHead) put(v, slot.startsWith('x:') ? 'extra' : slot);
+        else if (S !== B) {
+          sum.set(0, 0, 0); let tot = 0;
+          for (let k = i * 4; k < i * 4 + 4; k++) if (s.w[k]) {
+            const r = s.role[s.node[k]]; maps[r] ||= jointMap(S, B, r);
+            sum.addScaledVector(maps[r](q.copy(v)), s.w[k]); tot += s.w[k];
+          }
+          v.copy(sum).divideScalar(tot || 1);
+        }
+        v.toArray(pos, i * 3);
+        for (let k = i * 4; k < i * 4 + 4; k++) {
+          const r = onHead ? 'head' : s.role[s.node[k]];
+          role.push(r); node.push(onHead ? B.head : S === B ? s.node[k] : B.p.joints[r]);
+        }
+      }
+      const look = a.look[{ beard: 'hair' }[slot] || (slot.startsWith('x:') ? 'extra' : slot.replace('+', ''))] || {};
+      const same = !look.hue && !look.dye && (look.light ?? 1) === 1 && (!S.skin || !skin || hex(S.skin) === hex(skin));
+      out.push({ slot, edge: s.edge, pos, nor: s.nor, uv: s.uv, w: s.w, node, role, img: s.img && (same ? s.img : paint(s, S.skin, skin, look, slot === 'face' ? [] : S.p.cloth)) });
+    }
+  }
+  waistband(B, out);
+  if (!a.hat) crown(out);
+  return { B, F, out };
+}
+
+// hair that always had a hat on it is open on top: without one, it is closed with a crown in its own colours
+function crown(out) {
+  const N = 24, hair = out.filter(s => s.slot === 'hair' && s.img), b = new THREE.Box3(), v = new THREE.Vector3(); if (!hair.length) return;
+  for (const s of hair) for (let i = 0; i < s.pos.length; i += 3) b.expandByPoint(v.fromArray(s.pos, i));
+  const c = b.getCenter(new THREE.Vector3()), d = b.getSize(new THREE.Vector3()), all = out.filter(s => /^(face|hair)$/.test(s.slot));
+  const covered = (x, z) => all.some(s => { for (let i = 0; i < s.pos.length; i += 9) {
+    const [ax, ay, az, bx, by, bz, cx, cy, cz] = s.pos.subarray(i, i + 9), D = (bz - cz) * (ax - cx) + (cx - bx) * (az - cz); if (!D) continue;
+    const u = ((bz - cz) * (x - cx) + (cx - bx) * (z - cz)) / D, w = ((cz - az) * (x - cx) + (ax - cx) * (z - cz)) / D;
+    if (u >= 0 && w >= 0 && u + w <= 1 && u * ay + w * by + (1 - u - w) * cy > c.y) return true;
+  } });
+  if ([[0, 0], [.25, 0], [-.25, 0], [0, .25], [0, -.25]].filter(([x, z]) => covered(c.x + x * d.x, c.z + z * d.z)).length > 3) return;
+  // the rim: the highest point all the way round
+  const rim = Array.from({ length: N }, () => ({ y: -1e9 })), by = hair[0];
+  for (const s of all) for (let i = 0; i < s.pos.length / 3; i++) {
+    const [x, y, z] = s.pos.subarray(i * 3, i * 3 + 3), a = Math.atan2(x - c.x, z - c.z), r = Math.hypot(x - c.x, z - c.z), k = Math.round(a / (2 * Math.PI) * N + N) % N;
+    if (r < Math.min(d.x, d.z) * .2) continue;
+    if (y > rim[k].y) rim[k] = { y, r };
+  }
+  // the hair's middle colour, and the few spots of its picture closest to it (a strand each)
+  const p = pixelsOf(by.img), spots = [];
+  for (let i = 0; i < by.uv.length; i += 6) {
+    const uv = [0, 1].map(q => (by.uv[i + q] + by.uv[i + 2 + q] + by.uv[i + 4 + q]) / 3), [px, py] = [p.width, p.height].map((n, q) => Math.floor((uv[q] % 1 + 1) % 1 * n));
+    const [cr, cg, cb, ca] = p.data.subarray((py * p.width + px) * 4, (py * p.width + px) * 4 + 4); if (ca > 200) spots.push({ uv, c: [cr, cg, cb] });
+  }
+  const near = k => { for (let i = 0; i <= N / 2; i++) for (const j of [k + i, k - i]) { const x = rim[(j + N) % N]; if (x.r) return x; } };
+  if (!near(0) || !spots.length) return;
+  const mid = [0, 1, 2].map(q => spots.map(x => x.c[q]).sort((m, n) => m - n)[spots.length >> 1]), far = x => Math.hypot(...x.c.map((n, q) => n - mid[q]));
+  const strands = spots.sort((m, n) => far(m) - far(n)).slice(0, 5);
+  const top = Math.max(...rim.map(x => x.y)) + d.x * .18, s = { slot: 'hair', edge: [], pos: [], nor: [], uv: [], w: [], node: [], role: [], img: by.img };
+  const at = (k, j) => {   // j: 0 the rim (tucked a little under the hair) .. 5 the top
+    k = (k + N) % N; const e = near(k), t = j / 5 * Math.PI / 2, a = k / N * 2 * Math.PI, r = e.r * .98 * Math.cos(t);
+    return { p: [c.x + r * Math.sin(a), e.y - d.x * .01 + (top - e.y) * Math.sin(t), c.z + r * Math.cos(a)], n: [Math.sin(a) * Math.cos(t), Math.sin(t) + .3, Math.cos(a) * Math.cos(t)] };
+  };
+  for (let k = 0; k < N; k++) for (let j = 0; j < 5; j++) for (const [x, y] of [[0, 0], [1, 0], [1, 1], ...(j < 4 ? [[0, 0], [1, 1], [0, 1]] : [])]) {
+    const q = at(k + x, j + y); s.pos.push(...q.p); s.nor.push(...q.n); s.uv.push(...strands[k * 2 % strands.length].uv);
+    s.w.push(1, 0, 0, 0); for (let i = 0; i < 4; i++) { s.node.push(by.node[0]); s.role.push('head'); }
+  }
+  s.pos = new Float32Array(s.pos); out.push(s);
+}
+
+// another body's legs: their upper edge is drawn up into the outfit and made as wide as it, down to the thighs
+function waistband(B, out) {
+  const ring = slot => {   // its height, middle and width; the outermost points are capes and sashes, not the waist
+    const at = [0, 1, 2].map(k => out.filter(s => s.slot === slot).flatMap(s => s.edge.map(i => s.pos[i * 3 + k])).sort((a, b) => a - b));
+    const of = (k, f) => at[k][Math.floor((at[k].length - 1) * f)], mid = k => (of(k, .08) + of(k, .92)) / 2, half = k => of(k, .92) - of(k, .08);
+    return at[0].length > 5 && { y: of(1, .5), mid: { x: mid(0), z: mid(2) }, half: { x: half(0), z: half(2) } };
+  };
+  const t = ring('top+'), l = ring('bottom+'); if (!t || !l) return;
+  const h = B.p.height, up = clamp(t.y + h * .01 - l.y, -h * .15, h * .1), from = Math.min(B.at('l_upper_leg').y, l.y) - h * .08;
+  const kx = clamp(t.half.x / l.half.x, .5, 1.35), kz = clamp(t.half.z / l.half.z, .5, 1.35);
+  for (const s of out) if (s.slot.startsWith('bottom')) for (let i = 0; i < s.pos.length; i += 3) {
+    const f = clamp((s.pos[i + 1] - from) / (l.y - from), 0, 1), x = s.pos[i], z = s.pos[i + 2];
+    s.pos[i] += f * (t.mid.x + (x - l.mid.x) * kx - x); s.pos[i + 1] += f * up; s.pos[i + 2] += f * (t.mid.z + (z - l.mid.z) * kz - z);
+  }
+}
+
+// ------------------------------------------------------------ 3D
+const view = $('view');
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+view.append(renderer.domElement);
+function lit(bg) {
+  const s = new THREE.Scene(); s.background = new THREE.Color(bg);
+  s.add(new THREE.HemisphereLight(0xffffff, 0x9a94a8, 2.6));
+  const d = new THREE.DirectionalLight(0xfff2dd, 1.3); d.position.set(4, 8, 10); s.add(d);
+  return s;
+}
+const scene = lit(0x39424f), stage = new THREE.Group(); scene.add(stage);
+const floor = new THREE.Mesh(new THREE.CircleGeometry(11, 48), new THREE.MeshLambertMaterial({ color: 0x55606e })); floor.rotation.x = -Math.PI / 2; scene.add(floor);
+const camera = new THREE.PerspectiveCamera(30, 1, .1, 2000);
+const controls = new OrbitControls(camera, renderer.domElement);
+new ResizeObserver(() => { const r = view.getBoundingClientRect(); renderer.setSize(r.width, r.height, false); camera.aspect = r.width / r.height; camera.updateProjectionMatrix(); }).observe(view);
+const clock = new THREE.Clock(); let live = null;
+function draw() { const dt = Math.min(clock.getDelta(), .1); if (live?.playing) live.B.mixer.update(dt); controls.update(); renderer.render(scene, camera); }
+renderer.setAnimationLoop(draw);
+
+const materials = img => {
+  const map = img && new THREE.Texture(img); if (map) { map.flipY = false; map.colorSpace = THREE.SRGBColorSpace; map.wrapS = map.wrapT = THREE.RepeatWrapping; map.needsUpdate = true; }
+  return new THREE.MeshLambertMaterial({ map, alphaTest: .4, side: THREE.DoubleSide });
+};
+function geometry(s) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(s.pos), 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(s.nor), 3));
+  g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(s.uv), 2));
+  return g;
+}
+const scrap = o => o.traverse(m => { if (m.isMesh) { m.geometry.dispose(); m.material.map?.dispose(); m.material.dispose(); m.skeleton?.dispose(); } });
+
+// shown at once with the small pictures; with the HD ones, and kept for Undo, when nothing has changed for a moment
+let turn = 0, rest; const past = [];
+async function show(hd) {
+  clearTimeout(rest);
+  const my = ++turn, made = await assemble(A, hd);
+  if (my !== turn) return;   // a newer choice was made while this one loaded
+  const { B, out } = made, used = [...new Set(out.flatMap(s => s.node))];
+  const skeleton = new THREE.Skeleton(used.map(n => B.node.get(n)), used.map(n => B.T.get(n).clone().invert()));
+  const at = new Map(used.map((n, i) => [n, i])), old = [...stage.children];
+  stage.clear(); old.filter(o => o.userData.mine).forEach(scrap);
+  const k = 17 / B.p.height > 1.5 || 17 / B.p.height < .6 ? 17 / B.p.height : 1;   // giants stand at a person's size here
+  stage.scale.set(A.shape.height * A.shape.build * k, A.shape.height * k, A.shape.height * A.shape.build * k);
+  stage.add(B.root);
+  const body = new THREE.Group(); body.userData.mine = true; stage.add(body); stage.updateMatrixWorld(true);
+  for (const s of out) {
+    const g = geometry(s);
+    g.setAttribute('skinIndex', new THREE.BufferAttribute(new Uint16Array(s.node.map(n => at.get(n))), 4));
+    g.setAttribute('skinWeight', new THREE.BufferAttribute(new Float32Array(s.w), 4));
+    const m = new THREE.SkinnedMesh(g, materials(s.img)); m.frustumCulled = false; m.normalizeSkinWeights();
+    body.add(m); m.bind(skeleton, new THREE.Matrix4());
+    m.bindMode = THREE.DetachedBindMode; m.bindMatrixInverse.identity(); m.matrixAutoUpdate = false; m.matrix.identity(); m.matrixWorldAutoUpdate = false; m.matrixWorld.identity();
+  }
+  if (live?.B !== B) { live = { B, made, tall: B.p.height * stage.scale.y }; motions(); look('body'); }
+  live.made = made;
+  if (hd) { const s = JSON.stringify(A); if (past.at(-1) !== s) past.push(s); return; }
+  renderControls(); marks();
+  rest = setTimeout(() => show(true).catch(fail), 400);
+}
+async function undo() {
+  if (past.at(-1) === JSON.stringify(A)) { if (past.length < 2) return; past.pop(); }
+  if (past.length) A = JSON.parse(past.at(-1));
+  document.activeElement?.blur?.(); await show();
+}
+function look(at) {
+  const h = Math.max(live?.tall || 17, 13); controls.target.set(0, at === 'head' ? h * .82 : h * .5, 0);
+  camera.position.copy(controls.target).add(at === 'head' ? new THREE.Vector3(5, 2, 17) : new THREE.Vector3(12, 5, 38).multiplyScalar(h / 17)); controls.update();
+}
+
+function motions() {
+  const sel = $('anim'); sel.innerHTML = '';
+  live.B.clips.forEach((c, i) => sel.append(new Option(c.name, i)));
+  sel.append(new Option('T-pose', 'T'));
+  sel.value = Math.max(0, live.B.clips.findIndex(c => /idle/i.test(c.name))); if (!live.B.clips.length) sel.value = 'T';
+  motion();
+}
+function motion() {
+  const { B } = live, v = $('anim').value; B.mixer.stopAllAction(); live.playing = v !== 'T'; stage.rotation.y = 0;
+  if (live.playing) {
+    B.mixer.clipAction(B.clips[v]).reset().play(); B.mixer.update(0); stage.updateMatrixWorld(true);
+    // some motions are a scene's, seen from behind or the side: turned to face us
+    const hips = B.p.joints.hips, e = B.node.get(hips).matrixWorld.clone().multiply(B.T.get(hips).clone().invert()).elements, yaw = Math.atan2(e[8], e[10]);
+    if (Math.abs(yaw) > .9) stage.rotation.y = -yaw;
+  }
+  // T-pose: every joint where it was read (parents first, so the local matrices come out right)
+  else B.root.traverse(o => { const i = [...B.node].find(([, n]) => n === o)?.[0]; if (i === undefined) return;
+    o.updateWorldMatrix(true, false); const up = o.parent.matrixWorld.clone(), rootM = B.root.matrixWorld.clone();
+    up.invert().multiply(rootM).multiply(B.T.get(i)).decompose(o.position, o.quaternion, o.scale); o.matrix.compose(o.position, o.quaternion, o.scale); o.updateWorldMatrix(false, false); });
+}
+
+// ------------------------------------------------------------ the parts to pick from
+const thumbs = [];   // {slot, id, key, label, img}
+const small = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true }); small.setSize(128, 128);
+const smallScene = lit(0x30343b), smallCam = new THREE.PerspectiveCamera(24, 1, .1, 4000);
+function thumb(P, slots, box) {
+  const g = new THREE.Group(), b = new THREE.Box3();
+  for (const s of slots) for (const u of P.soups[s] || []) { const m = new THREE.Mesh(geometry(u), materials(u.img)); m.geometry.computeBoundingBox(); if (box.includes(s)) b.union(m.geometry.boundingBox); g.add(m); }
+  smallScene.add(g);
+  const c = b.getCenter(new THREE.Vector3()), r = b.getSize(new THREE.Vector3()).length() / 2 * 2.1 + .01;
+  smallCam.position.copy(c).add(new THREE.Vector3(.45, .18, 1).normalize().multiplyScalar(r * 2.1)); smallCam.lookAt(c);
+  small.render(smallScene, smallCam); smallScene.remove(g); scrap(g);
+  return small.domElement.toDataURL('image/webp', .85);
+}
+function addThumbs(P) {
+  const id = P.p.id, name = P.p.name, put = (slot, key, label, slots, box = slots) => thumbs.push({ slot, id, key, label, place: P.p.place, img: thumb(P, slots, box) });
+  put('preset', id, name, Object.keys(P.soups));
+  for (const s of ['face', 'hair', 'hat', 'beard', 'top', 'bottom']) if (P.soups[s]) put(s, id, name, [s]);
+  for (const s of slotsOf(P).extras) put('extra', id + '|' + s, s.slice(2) + ' (' + name + ')', [s]);
+}
+function renderTabs() {
+  $('tabs').innerHTML = '';
+  for (const [s, label] of SLOTS) {
+    const b = document.createElement('button'); b.textContent = label; b.role = 'tab'; b.ariaSelected = s === tab;
+    b.onclick = () => { tab = s; renderTabs(); renderGrid(); renderControls(); look(s === 'preset' || s === 'top' || s === 'bottom' ? 'body' : 'head'); };
+    $('tabs').append(b);
+  }
+}
+const chosen = t => t.slot === 'preset' ? false : t.slot === 'extra' ? A.extras.includes(t.key) : A[t.slot] === t.key;
+function tile(t) {
+  const b = document.createElement('button'); b.className = 'part'; b.part_ = t; b.ariaPressed = chosen(t);
+  if (t.img) { const i = new Image(); i.src = t.img; i.alt = ''; b.append(i); } else { const d = document.createElement('div'); d.className = 'none'; d.textContent = 'none'; b.append(d); }
+  const s = document.createElement('span'); s.textContent = t.label; b.append(s);
+  b.onclick = () => pick(t).catch(fail);
+  return b;
+}
+const shown = t => t.slot === tab && (!$('filter').value || (t.label + ' ' + t.place).toLowerCase().includes($('filter').value.toLowerCase()));
+function renderGrid() {
+  $('grid').innerHTML = '';
+  if (['hair', 'hat', 'beard', 'extra', 'face'].includes(tab)) $('grid').append(tile({ slot: tab, key: null, label: tab === 'extra' ? 'No extras' : 'None' }));
+  thumbs.filter(shown).forEach(t => $('grid').append(tile(t)));
+}
+function marks() { for (const b of $('grid').children) b.ariaPressed = b.part_.key === null && tab === 'extra' ? !A.extras.length : chosen(b.part_); }
+
+async function pick(t) {
+  if (t.slot === 'preset') { A = preset(await person(t.key)); $('name').value = t.label; }
+  else if (t.slot === 'extra') A.extras = t.key === null ? [] : A.extras.includes(t.key) ? A.extras.filter(e => e !== t.key) : [...A.extras, t.key];
+  else A[t.slot] = t.key;
+  await show();
+}
+async function random() {
+  const any = (s, chance = 1) => { const l = thumbs.filter(t => t.slot === s && !/Moon|Genie|Minotaur|Couscous|Black Knight|Osmond|Amuleo|Boon|Gotch|Tomahon/.test(t.label)); return Math.random() < chance && l.length ? l[Math.floor(Math.random() * l.length)].key : null; };
+  const hat = any('hat', .45);
+  A = { ...fresh(), face: any('face'), hair: any('hair', hat ? .3 : .85), hat, beard: any('beard', .2), extras: [any('extra', .3)].filter(Boolean), top: any('top'), bottom: any('bottom') };
+  if (Math.random() < .5) A.look.hair = { dye: hex([0, 0, 0].map(() => 40 + Math.random() * 190)) };
+  for (const s of ['hat', 'top', 'bottom']) if (Math.random() < .5) A.look[s] = { hue: Math.round(Math.random() * 360 - 180) };
+  $('name').value = 'My Avatar'; await show();
+}
+
+// ------------------------------------------------------------ sliders and colours
+let timer; const later = () => { clearTimeout(timer); timer = setTimeout(() => show().catch(fail), 40); };
+function control(box, label, type, value, normal, set, o = {}) {
+  const d = document.createElement('label'); d.className = 'ctl';
+  const n = document.createElement('span'), i = document.createElement('input'), b = document.createElement('button');
+  n.textContent = label; i.type = type; Object.assign(i, o); i.value = value ?? normal; i.ariaLabel = label;
+  i.oninput = () => { set(type === 'range' ? +i.value : i.value); later(); };
+  b.textContent = '↺'; b.title = b.ariaLabel = 'Reset ' + label; b.onclick = e => { e.preventDefault(); i.value = normal; set(undefined); later(); };
+  d.append(n, i, b); box.append(d);
+}
+function renderControls() {
+  if (document.activeElement?.type === 'range' || document.activeElement?.type === 'color') return;   // not under the user's hand
+  const c = $('colors'), s = $('shape'), f = $('fit'); c.innerHTML = s.innerHTML = f.innerHTML = '';
+  const look = (slot, k) => v => { const l = A.look[slot] ||= {}; if (v === undefined) delete l[k]; else l[k] = v; };
+  const skin = live?.made.F.skin ? hex(live.made.F.skin) : '#e8b48c';
+  control(c, 'Skin', 'color', A.skin, skin, v => A.skin = v ?? null);
+  control(c, 'Hair', 'color', A.look.hair?.dye, '#6b4a2f', look('hair', 'dye'));
+  for (const [slot, label] of [['hat', 'Headwear'], ['top', 'Outfit'], ['bottom', 'Legs']]) {
+    control(c, label, 'range', A.look[slot]?.hue, 0, look(slot, 'hue'), { min: -180, max: 180, title: 'Hue' });
+    control(c, '· brightness', 'range', A.look[slot]?.light, 1, look(slot, 'light'), { min: .4, max: 1.8, step: .05 });
+  }
+  for (const [k, label, min, max] of [['height', 'Height', .7, 1.3], ['build', 'Build', .7, 1.4], ['head', 'Head size', .7, 1.8]])
+    control(s, label, 'range', A.shape[k], 1, v => A.shape[k] = v ?? 1, { min, max, step: .02 });
+  const slot = [...HEAD, 'extra'].includes(tab) ? tab : null;
+  $('fitTitle').hidden = !slot; if (!slot) return;
+  $('fitTitle').textContent = 'Fit: ' + SLOTS.find(x => x[0] === slot)[1];
+  const fit = k => v => { const l = A.fit[slot] ||= {}; if (v === undefined) delete l[k]; else l[k] = v; };
+  control(f, 'Size', 'range', A.fit[slot]?.size, 1, fit('size'), { min: .6, max: 1.6, step: .02 });
+  control(f, 'Up / down', 'range', A.fit[slot]?.up, 0, fit('up'), { min: -12, max: 12, step: .25 });
+  control(f, 'Front / back', 'range', A.fit[slot]?.out, 0, fit('out'), { min: -12, max: 12, step: .25 });
+}
+
+// ------------------------------------------------------------ out of the editor: one skinned .glb in the T-pose on a plain humanoid skeleton
+const BONES = [['hips', 'Hips', null], ['spine', 'Spine', 'hips'], ['neck', 'Neck', 'spine'], ['head', 'Head', 'neck'],
+  ...[['l', 'Left'], ['r', 'Right']].flatMap(([s, n]) => [['_shoulder', 'Shoulder', 'spine'], ['_upper_arm', 'Arm', '_shoulder'], ['_lower_arm', 'ForeArm', '_upper_arm'], ['_hand', 'Hand', '_lower_arm'],
+    ['_upper_leg', 'UpLeg', 'hips'], ['_lower_leg', 'Leg', '_upper_leg'], ['_foot', 'Foot', '_lower_leg'], ['_toes', 'ToeBase', '_foot']].map(([r, b, up]) => [s + r, n + b, up[0] === '_' ? s + up : up]))];
+
+function glb() {
+  const { B, out } = live.made, U = .1 * 17 / B.p.height, S = A.shape, k = [U * S.height * S.build, U * S.height, U * S.height * S.build];
+  let low = Infinity; for (const s of out) for (let i = 1; i < s.pos.length; i += 3) low = Math.min(low, s.pos[i]);
+  const place = v => [v.x * k[0], (v.y - low) * k[1], v.z * k[2]];
+  const at = {}; for (const [r, , up] of BONES) {
+    at[r] = place(B.at(r));   // a rig without this joint: a little further along than the one above
+    if (up && Math.hypot(...at[r].map((v, i) => v - at[up][i])) < .02) at[r] = at[up].map((v, i) => v + (r === 'head' ? [0, .06, 0] : /hand/.test(r) ? [Math.sign(v) * .06, 0, 0] : /toes/.test(r) ? [0, 0, .08] : /foot/.test(r) ? [0, .05 - v, 0] : [0, -.03, 0])[i]);
+  }
+  const chunks = [], views = [], accessors = []; let size = 0;
+  const view = bytes => { views.push({ buffer: 0, byteOffset: size, byteLength: bytes.byteLength }); const pad = (4 - bytes.byteLength % 4) % 4; chunks.push(bytes, new Uint8Array(pad)); size += bytes.byteLength + pad; return views.length - 1; };
+  const acc = (arr, comp, type, n, extra) => accessors.push({ bufferView: view(new Uint8Array(arr.buffer)), componentType: comp, type, count: arr.length / n, ...extra }) - 1;
+  const images = [], prims = [], where = new Map(BONES.map(([r], i) => [r, i]));
+  for (const s of out) {
+    const n = s.pos.length / 3, pos = new Float32Array(n * 3), own = new Uint16Array(s.node), J = new Uint8Array(n * 4), W = new Float32Array(n * 4), lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9];
+    for (let i = 0; i < n; i++) {
+      const p = place(new THREE.Vector3().fromArray(s.pos, i * 3)); p.forEach((v, q) => { pos[i * 3 + q] = v; lo[q] = Math.min(lo[q], Math.fround(v)); hi[q] = Math.max(hi[q], Math.fround(v)); });
+      const sum = {}; let tot = 0; for (let q = i * 4; q < i * 4 + 4; q++) if (s.w[q] > 0) { sum[s.role[q]] = (sum[s.role[q]] || 0) + s.w[q]; tot += s.w[q]; }
+      Object.entries(sum).forEach(([r, w], q) => { J[i * 4 + q] = where.get(r); W[i * 4 + q] = w / tot; });
+    }
+    let c = s.img; if (c && !c.toDataURL) { c = document.createElement('canvas'); c.width = s.img.width; c.height = s.img.height; c.getContext('2d').putImageData(pixelsOf(s.img), 0, 0); }
+    if (!c) { c = document.createElement('canvas'); c.width = c.height = 4; const x = c.getContext('2d'); x.fillStyle = '#888'; x.fillRect(0, 0, 4, 4); }
+    const png = Uint8Array.from(atob(c.toDataURL('image/png').split(',')[1]), x => x.charCodeAt(0));   // (toBlob waits for an idle browser: a second a picture)
+    prims.push({ material: images.push({ bufferView: view(png), mimeType: 'image/png', name: s.slot }) - 1, attributes: {
+      POSITION: acc(pos, 5126, 'VEC3', 3, { min: lo, max: hi }), NORMAL: acc(new Float32Array(s.nor), 5126, 'VEC3', 3),
+      TEXCOORD_0: acc(new Float32Array(s.uv), 5126, 'VEC2', 2), JOINTS_0: acc(J, 5121, 'VEC4', 4), WEIGHTS_0: acc(W, 5126, 'VEC4', 4),
+      _NODE: acc(own, 5123, 'VEC4', 4), _WEIGHT: acc(new Float32Array(s.w), 5126, 'VEC4', 4) } });   // as the body's own rig has them (avatar_game.py)
+  }
+  const ibm = new Float32Array(BONES.length * 16);
+  BONES.forEach(([r], i) => ibm.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...at[r].map(v => -v), 1], i * 16));
+  const doc = { asset: { version: '2.0', generator: 'Dark Cloud Avatar Creator' }, extras: { body: B.p.id, k, low, scale: stage.scale.toArray() }, scene: 0, scenes: [{ nodes: [0, BONES.length] }],
+    nodes: [...BONES.map(([r, name, up], i) => { const kids = BONES.flatMap((b, j) => b[2] === r ? [j] : []); return { name, translation: at[r].map((v, q) => v - (up ? at[up][q] : 0)), ...(kids.length && { children: kids }) }; }), { name: 'Avatar', mesh: 0, skin: 0 }],
+    meshes: [{ name: 'Avatar', primitives: prims }], skins: [{ joints: BONES.map((_, i) => i), skeleton: 0, inverseBindMatrices: acc(ibm, 5126, 'MAT4', 16) }],
+    materials: images.map((im, i) => ({ name: im.name, doubleSided: true, alphaMode: 'MASK', alphaCutoff: .4, pbrMetallicRoughness: { baseColorTexture: { index: i }, metallicFactor: 0, roughnessFactor: 1 } })),
+    textures: images.map((_, i) => ({ source: i, sampler: 0 })), samplers: [{ wrapS: 10497, wrapT: 10497 }], images, accessors, bufferViews: views, buffers: [{ byteLength: size }] };
+  let text = new TextEncoder().encode(JSON.stringify(doc)); text = new Uint8Array([...text, ...Array((4 - text.length % 4) % 4).fill(32)]);
+  const head = new Uint32Array([0x46546C67, 2, 28 + text.length + size, text.length, 0x4E4F534A]), bin = new Uint32Array([size, 0x004E4942]);
+  return new Blob([head, text, bin, ...chunks]);
+}
+
+async function save() {
+  await show(true);
+  const name = $('name').value.trim(), avatar = { ...structuredClone(A), lines: $('lines').value.split('\n').map(s => s.trim()).filter(Boolean) }, blob = await glb();   // as it is now: the next choice may come before this is done
+  const data = await new Promise(r => { const f = new FileReader(); f.onload = () => r(f.result.split(',')[1]); f.readAsDataURL(blob); });
+  const r = await api('/api/avatar/save', { name, avatar, glb: data });
+  log(`Saved ${r.file}`); await listSaved(); return r.name;
+}
+async function listSaved() {
+  const { saved, game } = await api('/api/avatar/saved'), sel = $('saved'); sel.length = 1; saved.forEach(n => sel.append(new Option(n, n)));
+  inGame = game; gameState();
+}
+let inGame = [];
+function gameState() {
+  $('remove').hidden = !inGame.some(a => a.name === $('name').value.trim());
+  $('inGame').textContent = inGame.length ? 'In the game: ' + inGame.map(a => `${a.name} (${[a.file && 'townsperson', a.outfit && 'outfit'].filter(Boolean).join(', ')})`).join('; ') : '';
+}
+async function toGame(what, target) {   // the server does one at a time and says in the log how it went
+  const buttons = ['person', 'outfit', 'remove', 'swap'].map($); buttons.forEach(b => b.disabled = true);
+  try { await api('/api/avatar/game', { name: what === 'remove' ? $('name').value.trim() : await save(), what, target }); } catch (e) { fail(e); }
+  buttons.forEach(b => b.disabled = false);
+}
+async function followLog() {
+  let next = 0; try { next = (await api('/api/log?since=1e9'.replace('1e9', '999999999'))).next; } catch { }
+  setInterval(async () => { try { await api('/api/ping'); const r = await api('/api/log?since=' + next); next = r.next; r.lines.forEach(log); if (r.lines.length) await listSaved(); } catch { } }, 2000);
+}
+
+$('filter').oninput = renderGrid;
+$('anim').onchange = motion;
+$('random').onclick = () => random().catch(fail);
+$('save').onclick = () => save().catch(fail);
+$('saved').onchange = async e => { const n = e.target.value; e.target.value = ''; if (!n) return;
+  try { const { lines = [], ...a } = (await api('/api/avatar/open?name=' + encodeURIComponent(n))).avatar; A = { ...fresh(), ...a }; $('name').value = n; $('lines').value = lines.join('\n'); gameState(); await show(); } catch (x) { fail(x); } };
+$('undo').onclick = () => undo().catch(fail);
+addEventListener('keydown', e => { if (e.ctrlKey && e.key === 'z' && !/^(text|textarea)$/.test(document.activeElement?.type)) { e.preventDefault(); undo().catch(fail); } });
+$('name').oninput = gameState;
+$('person').onclick = () => toGame('person');
+$('outfit').onclick = () => toGame('outfit');
+$('remove').onclick = () => toGame('remove');
+$('swap').onclick = async () => {
+  const t = $('target'), who = t.selectedOptions[0].text;
+  if (!confirm(`Make ${who} look like "${$('name').value}" in the game?\n\nAny swap already on that character is replaced.\n\nIf the game is running with the Mod Manager open, it reloads by itself when this is done.`)) return;
+  await toGame('swap', t.value);
+};
+
+(async () => {
+  renderTabs(); followLog(); listSaved().catch(fail);
+  log('Reading the cast...');
+  CAST = (await api('/api/avatar/cast')).people;
+  CAST.sort((a, b) => (a.place ? 1 : 0) - (b.place ? 1 : 0) || a.place.localeCompare(b.place) || a.name.localeCompare(b.name));
+  for (const p of CAST) $('target').append(new Option(p.name + (p.place ? ` (${p.place})` : ''), p.id));
+  const toan = CAST.find(p => p.name === 'Toan') || CAST[0]; $('target').value = toan.id;
+  A = preset(await person(toan.id)); await show();
+  for (const p of CAST) try { const P = await person(p.id); const n = thumbs.length; addThumbs(P); thumbs.slice(n).filter(shown).forEach(t => $('grid').append(tile(t))); } catch (e) { fail(new Error(p.name + ': ' + e.message)); }
+  renderGrid(); marks(); $('random').disabled = false; log(`${CAST.length} people, ${thumbs.length - CAST.length} parts.`);
+})().catch(fail);
+window.AV = { get A() { return A; }, set A(v) { A = v; }, show, preset, person, thumbs, glb, pick, random, undo, look, draw, get live() { return live; }, get CAST() { return CAST; } };   // for tests
+</script>
+</body>
+</html>

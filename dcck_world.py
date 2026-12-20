@@ -2,6 +2,7 @@
 
   pyw dcck_world.py          starts the editor and opens its window
   py  dcck_world.py --no-open  starts the server only (prints the address)
+  pyw dcck_world.py --avatar   opens the Avatar Creator instead of the floor editor
 
 Everything is served from 127.0.0.1 only. Floors are saved into a project (a mod in the mods folder)
 as datapack documents gameplay/dungeons/d<dungeon>/floor_<floor>.json; the "Dungeon Floors" code mod
@@ -20,6 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import avatar_game  # noqa: E402
+import avatarlib  # noqa: E402
 import dcck_core  # noqa: E402
 import floorlib as F  # noqa: E402
 import scenelib as S  # noqa: E402
@@ -200,6 +203,20 @@ def api(path, q, body):
             raise dcck_core.KitError('unknown start place ' + jump)
         threading.Thread(target=lambda: _test_scene(project, jump), daemon=True).start()
         return {'ok': True}
+    # Avatar Creator (avatarlib)
+    if path == '/api/avatar/cast':
+        return {'people': avatarlib.cast(data_root(), KIT.mgr.settings['mods'], log)}
+    if path == '/api/avatar/saved':
+        return {'saved': avatarlib.saved(), 'game': avatar_game.listed(KIT.mgr.settings['mods'])}
+    if path == '/api/avatar/open':
+        return {'avatar': avatarlib.open_avatar(q['name'])}
+    if path == '/api/avatar/save':
+        name, file = avatarlib.save(body['name'], body['avatar'], body['glb'])
+        return {'name': name, 'file': file}
+    if path == '/api/avatar/game':
+        args = avatarlib.game_command(data_root(), KIT.mgr.settings['mods'], body['name'], body['what'], body.get('target'))
+        threading.Thread(target=_avatar_to_game, args=(args, body['name'], body['what']), daemon=True).start()
+        return {'ok': True}
     raise dcck_core.KitError('unknown request ' + path)
 
 
@@ -233,6 +250,22 @@ def _run_logged(args, cwd):
 
 
 TESTING = threading.Lock()
+
+
+def _avatar_to_game(args, name, what):
+    TESTING.acquire()  # (one at a time: the next waits its turn)
+    try:
+        log(f'{name}: working on it...')
+        if _run_logged(args, HERE) != 0:
+            log('That did not work - see the lines above.')
+            return
+        mod = 'Model Swap' if what == 'swap' else 'Avatars'
+        if what != 'remove' and mod not in KIT.mgr.state.get('enabled', []):
+            log(f'Now turn on "{mod}" in the Mod Manager and press Play.')
+    except Exception as e:
+        log(f'That did not work: {e}')
+    finally:
+        TESTING.release()
 
 
 def _test(project, dungeon):
@@ -292,10 +325,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._file(WEB, 'editor.html')
             if u.path == '/towns':
                 return self._file(WEB, 'towns.html')
+            if u.path == '/avatar':
+                return self._file(WEB, 'avatar.html')
             if u.path.startswith('/static/'):
                 return self._file(os.path.join(WEB, 'static'), u.path[len('/static/'):])
             if u.path.startswith('/data/'):
                 return self._file(data_root(), u.path[len('/data/'):])
+            if u.path.startswith('/hd/'):  # the HD Textures mod's picture in place of the game's
+                return self._file(os.path.join(KIT.mgr.settings['mods'], 'HD Textures', 'data'), u.path[len('/hd/'):])
             if u.path.startswith('/api/'):
                 return self._send(200, api(u.path, q, None))
             self._send(404, {'error': 'not found'})
@@ -340,7 +377,7 @@ def main():
             srv = Server(('127.0.0.1', port), Handler)
         except OSError:
             port += 1
-    url = f'http://127.0.0.1:{port}/'
+    url = f'http://127.0.0.1:{port}/' + ('avatar' if '--avatar' in sys.argv else '')
     print('World Editor at', url, flush=True)
     if '--no-open' not in sys.argv:
         open_window(url)

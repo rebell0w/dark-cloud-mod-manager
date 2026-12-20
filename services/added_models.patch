@@ -1,0 +1,25 @@
+--- a/port/src/data/model_gltf.cpp
++++ b/port/src/data/model_gltf.cpp
+@@ -190,6 +190,22 @@
+     }
+     for (const auto &[alias, entry] : index.items()) {
+         state.index.emplace(Key(alias), entry);
++    }
++    // A mod's <name>.models.json beside it adds sources in the same form: a model copied under a new name
++    // (with its own bundle, and so its own .mod.gltf). The disc's entries stay as they are.
++    for (const std::string &file : DataReadListFiles()) {
++        if (file.find('/') != std::string::npos || !file.ends_with(".models.json")) {
++            continue;
++        }
++        std::vector<std::uint8_t> text;
++        const Json added = DataReadReadFile(file, text) ? Json::parse(text.begin(), text.end(), nullptr, false) : Json();
++        if (!added.is_object()) {
++            std::fprintf(stderr, "%s: not a source index\n", file.c_str());
++            continue;
++        }
++        for (const auto &[alias, entry] : added.items()) {
++            state.index.emplace(Key(alias), entry);
++        }
+     }
+ }
+ 

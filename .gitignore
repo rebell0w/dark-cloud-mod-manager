@@ -15,3 +15,4 @@ outbox/
 .source.lock*
 .release/
 .leakfix_backup_*/
+.avatars/

@@ -417,10 +417,20 @@ class App:
 
         left = ttk.Frame(top)
         left.pack(side='left', fill='both', expand=True)
-        cols = ('on', 'name', 'type', 'version', 'author')
+        row = ttk.Frame(left)
+        row.pack(fill='x', pady=(0, 6))
+        ttk.Label(row, text='Profile:').pack(side='left')
+        self.profile = ttk.Combobox(row, state='readonly', width=24)
+        self.profile.pack(side='left', padx=6)
+        self.profile.bind('<<ComboboxSelected>>', lambda e: self.use_profile())
+        ttk.Button(row, text='Save as...', command=self.save_profile).pack(side='left')
+        ttk.Button(row, text='Delete', command=self.delete_profile).pack(side='left', padx=6)
+        self.profile_note = ttk.Label(row, foreground='#555')
+        self.profile_note.pack(side='left', padx=6)
+        cols = ('on', 'name', 'type', 'coop', 'version', 'author')
         self.tree = ttk.Treeview(left, columns=cols, show='headings', selectmode='browse')
         for c, w, t in (('on', 50, 'On'), ('name', 300, 'Mod'), ('type', 120, 'Type'),
-                        ('version', 80, 'Version'), ('author', 140, 'Author')):
+                        ('coop', 110, 'In co-op'), ('version', 80, 'Version'), ('author', 140, 'Author')):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor='center' if c in ('on', 'version') else 'w', stretch=c == 'name')
         self.tree.tag_configure('off', foreground='#888888')
@@ -429,8 +439,9 @@ class App:
         self.tree.bind('<Double-1>', lambda e: self.toggle())
         self.tree.bind('<space>', lambda e: self.toggle())
         self.tree.bind('<<TreeviewSelect>>', lambda e: self.show_details())
-        ttk.Label(left, text='Double-click to turn a mod on/off.  Lower in the list wins when two mods replace the same file.',
-                  foreground='#555').pack(anchor='w', pady=(4, 0))
+        ttk.Label(left, text='Double-click to turn a mod on/off: what it needs comes on with it. The order only matters for mods that '
+                  'replace the same picture, model or text (orange): the lower one wins.', foreground='#555', wraplength=760,
+                  justify='left').pack(anchor='w', pady=(4, 0))
 
         side = ttk.Frame(top, padding=(8, 0, 0, 0))
         side.pack(side='right', fill='y')
@@ -441,19 +452,19 @@ class App:
                           ('Open Selected Mod', self.open_selected), ('Refresh', self.refresh), (None, None),
                           ('Check Mod', self.check_selected), ('Pack as .zip...', self.pack_selected),
                           ('Add 3D Model...', self.add_model), ('Add Sound...', self.add_sound),
-                          ('Patch from My Edits...', self.capture_edits), ('Fix Load Order', self.fix_order),
+                          ('Patch from My Edits...', self.capture_edits), ('Check All Mods On', self.fix_order),
                           ('Game Log', self.show_game_log)):
             if text is None:
                 ttk.Separator(side).pack(fill='x', pady=6)
                 continue
             ttk.Button(side, text=text, command=cmd, width=18).pack(fill='x', pady=2)
 
-        self.details = tk.Text(f, height=6, wrap='word', state='disabled', relief='flat', font=('Segoe UI', 9),
+        self.details = tk.Text(f, height=9, wrap='word', state='disabled', relief='flat', font=('Segoe UI', 9),
                                background=self.root.cget('background'))
-        self.details.pack(fill='x', pady=(8, 4))
+        self.details.pack(side='bottom', fill='x', pady=(8, 4), before=top)  # (the list gives way in a small window)
 
         bar = ttk.Frame(f)
-        bar.pack(fill='x')
+        bar.pack(side='bottom', fill='x', before=self.details)
         self.btn_play = ttk.Button(bar, text='▶  Build & Play', command=self.build_and_play)
         self.btn_play.pack(side='right', ipadx=12, ipady=4)
         self.btn_quick = ttk.Button(bar, text='Play (no rebuild)', command=self.play_only)
@@ -474,16 +485,25 @@ class App:
         self.mgr.reload_state()
         sel = self.selected()
         self.tree.delete(*self.tree.get_children())
-        conf = self.mgr.conflicts()
+        conf = {i for lv, w, l, _, _ in modkit.shared_files(self.mgr) if lv != modkit.INFO for i in (w, l)}
+        conf |= {name for lv, name, _ in modkit.order_problems(self.mgr) if lv == modkit.ERROR}
         en = set(self.mgr.state['enabled'])
         self._mods = {m.id: m for m in self.mgr.mods()}
         for m in self._mods.values():
             on = m.id in en
-            tag = ('conflict',) if on and m.id in conf else (() if on else ('off',))
-            self.tree.insert('', 'end', iid=m.id, values=('✔' if on else '', m.name, m.kind, m.version, m.author), tags=tag)
+            tag = ('conflict',) if on and (m.id in conf or m.name in conf) else (() if on else ('off',))
+            coop = {'client': 'your choice', 'picture': 'picture only', 'all': 'everyone', 'host': 'host', 'none': 'no'}.get(
+                m.meta.get('multiplayer'), '?')
+            self.tree.insert('', 'end', iid=m.id, values=('✔' if on else '', m.name, m.kind, coop, m.version, m.author), tags=tag)
         if sel and self.tree.exists(sel):
             self.tree.selection_set(sel)
         self.mgr.save()
+        own = modkit.own_profiles(self.mgr)
+        now = modkit.current_profile(self.mgr)
+        self.profile.configure(values=[*modkit.BUILT_IN, *own])
+        self.profile.set(now or 'Custom')
+        self.profile_note.configure(text=modkit.BUILT_IN[now][0] if now in modkit.BUILT_IN else
+                                    'one of yours' if now else 'your own selection: Save as... keeps it')
         self.show_details()
         self._load_pnach()
         if getattr(self, 'model_swap', None):
@@ -495,7 +515,10 @@ class App:
         if mid and mid in self._mods:
             m = self._mods[mid]
             txt = f'{m.name}' + (f'  v{m.version}' if m.version else '') + (f'  by {m.author}' if m.author else '')
-            txt += f'\n{m.description or "(no description)"}'
+            for level, name, msg in modkit.order_problems(self.mgr):
+                if name == m.name:
+                    txt += f'\n{"PROBLEM" if level == modkit.ERROR else "Note"}: {msg}'
+            txt += '\n' + '\n'.join(modkit.describe(self.mgr, m))
             parts = []
             if m.data_files():
                 parts.append(f'{len(m.data_files())} game file(s)')
@@ -508,15 +531,7 @@ class App:
             if m.lang_files():
                 parts.append('text in ' + ', '.join(f[:-5] for f in m.lang_files()))
             txt += '\nChanges: ' + (', '.join(parts) or 'nothing yet (empty mod)')
-            for level, name, msg in modkit.order_problems(self.mgr):
-                if name == m.name:
-                    txt += f'\n{"PROBLEM" if level == modkit.ERROR else "Note"}: {msg}'
-            c = self.mgr.conflicts().get(mid, [])
-            if c:
-                lost = [r for r, w in c if w != mid]
-                txt += f'\nConflicts: shares {len(c)} file(s) with other enabled mods'
-                if lost:
-                    txt += f'; {len(lost)} of them are overridden by a mod lower in the list (e.g. {lost[0]})'
+            txt += f'\n{m.description or "(no description)"}'
         self.details.configure(state='normal')
         self.details.delete('1.0', 'end')
         self.details.insert('1.0', txt)
@@ -524,14 +539,66 @@ class App:
 
     def toggle(self):
         mid = self.selected()
-        if mid:
-            self.mgr.set_enabled(mid, mid not in self.mgr.state['enabled'])
+        if not mid:
+            return
+        on = mid not in self.mgr.state['enabled']
+        if not on:
+            off = [mid] + [i for i in self.mgr.needed_by(mid) if i in self.mgr.state['enabled']]
+            if not self._leave_ok(off, ask_for=off[1:]):
+                return
+        others = self.mgr.set_enabled(mid, on)
+        if others:
+            self.log(f'{mid} turned {"on" if on else "off"}, and with it: {", ".join(others)}')
+        self.refresh()
+
+    def _leave_ok(self, off, ask_for=()):
+        """Before mods are turned off: what goes with them, and what becomes of what they saved."""
+        notes = [f'- {self._mods[i].name}: {self._mods[i].meta["save"]}' for i in off if i in self._mods and self._mods[i].meta.get('save')]
+        if not notes and not ask_for:
+            return True
+        return messagebox.askokcancel('Turn off', (f'These need it and go off too: {", ".join(ask_for)}\n\n' if ask_for else '') +
+                                      ('In your saves:\n' + '\n'.join(notes) + '\n\nYour saves are copied to save_backups before the '
+                                       'next start.' if notes else ''))
+
+    def use_profile(self):
+        name = self.profile.get()
+        self.mgr.reload_state()
+        on = {m.id for m in self.mgr.enabled_mods()}
+        want = modkit.profile_mods(self.mgr, name)[0]
+        if not modkit.current_profile(self.mgr) and not messagebox.askokcancel(
+                'Profile', f'Your selection now is not saved as a profile. Change to "{name}" anyway?\n(Save as... keeps it.)'):
+            self.refresh()
+            return
+        if self._leave_ok(sorted(on - want)):
+            missing = modkit.use_profile(self.mgr, name)
+            self.log(f'Profile "{name}": {len(want)} mod(s) on. Build & Play makes the game for exactly these.' +
+                     (f' Not installed here: {", ".join(missing)}' if missing else ''))
+        self.refresh()
+
+    def save_profile(self):
+        name = simpledialog.askstring('Save profile', 'Name for the mods that are on now:', parent=self.root)
+        if name:
+            try:
+                modkit.save_profile(self.mgr, name)
+            except core.PatchError as e:
+                messagebox.showerror('Save profile', str(e))
+            self.refresh()
+
+    def delete_profile(self):
+        name = self.profile.get()
+        if name not in modkit.own_profiles(self.mgr):
+            messagebox.showinfo('Delete profile', 'Only profiles you saved yourself can be deleted. No mod is deleted with one.')
+        elif messagebox.askyesno('Delete profile', f'Delete the profile "{name}"? (The mods stay as they are.)'):
+            modkit.save_profile(self.mgr, name, delete=True)
             self.refresh()
 
     def move(self, d):
         mid = self.selected()
         if mid:
+            before = [m.id for m in self.mgr.mods()]
             self.mgr.move(mid, d)
+            if before == [m.id for m in self.mgr.mods()]:
+                self.log(f'{mid} stays where it is: the next mod that way is one it must stay below or above (or the list ends).')
             self.refresh()
 
     def install_zip(self):
@@ -728,14 +795,14 @@ class App:
         self.refresh()
 
     def fix_order(self):
-        before = [m.id for m in self.mgr.mods()]
-        self.mgr.state['order'] = modkit.sorted_order(self.mgr)
-        self.mgr.save()
-        self.log('Load order: ' + ('already right.' if before == self.mgr.state['order'] else 'put right for every '
-                                   '"requires" / "load_after".'))
-        for level, name, msg in modkit.order_problems(self.mgr):
-            self.log(f'  {level}: {name} {msg}')
+        """Everything about the mods that are on, as a set. (The list itself is always kept in an order the mods allow.)"""
         self.refresh()
+        self.log('Checking the mods that are on together...')
+        mgr = self.mgr
+
+        def work():
+            self.q.put(('report', ('the mods that are on', [(lv, f'{name}: {msg}') for lv, name, msg in modkit.check_selection(mgr)])))
+        threading.Thread(target=work, daemon=True).start()
 
     def show_game_log(self):
         path = os.path.join(self.mgr.run_dir, 'logs', 'latest.log')
@@ -757,22 +824,23 @@ class App:
         self.mgr.reload_state()  # another window or tool may have applied/restored code since our last refresh
         with self.mgr.source_lock('Mod Manager build'):  # no one applies other mods between apply and build
             changed = self.mgr.apply_code()
-            if changed or force_build or not os.path.isfile(self.mgr.exe):
+            if changed or force_build or self.mgr.needs_build():
                 self.mgr.build(self.run_cmd)
             else:
                 self.mgr.log('Code mods unchanged and the game is built - skipping the build.')
 
     def _order_ok(self):
         """Before building or playing: say what is wrong with the enabled mods and let the player decide."""
+        self.mgr.reload_state()
         probs = modkit.order_problems(self.mgr)
         if not probs:
             return True
         lines = '\n'.join(f'- {name}: {msg}' for _, name, msg in probs)
         if not any(level == modkit.ERROR for level, _, _ in probs):
-            self.log('Load order notes:\n' + lines + '\n(Fix Load Order puts it right.)')
+            self.log('Notes on the mods that are on:\n' + lines)
             return True
-        return messagebox.askyesno('Dark Cloud Mod Manager', 'Some enabled mods will not work like this:\n\n' + lines +
-                                   '\n\nPlay anyway?', icon='warning')
+        messagebox.showwarning('Dark Cloud Mod Manager', 'The mods that are on cannot be built like this:\n\n' + lines)
+        return False
 
     def build_and_play(self):
         if not self._order_ok():
@@ -784,7 +852,8 @@ class App:
         self.run_bg(go)
 
     def build_only(self):
-        self.run_bg(lambda: self._prepare_and_build(force_build=True))
+        if self._order_ok():
+            self.run_bg(lambda: self._prepare_and_build(force_build=True))
 
     def play_only(self):
         if not self._order_ok():

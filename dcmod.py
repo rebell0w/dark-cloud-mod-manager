@@ -5,8 +5,11 @@
   py dcmod.py check --committed [REV]    check what is committed (git, default HEAD) and try its code mods together
   py dcmod.py selftest                   the Mod Manager's own self-checks (for its CI and git hooks)
   py dcmod.py hooks                      install git hooks: no push of mods or Mod Manager code that fails the checks
-  py dcmod.py sort                       put the load order right for every requires / load_after
-  py dcmod.py on MOD | off MOD           turn a mod on or off
+  py dcmod.py check --on                 the mods that are on, as a set: needs, versions, shared files, code together
+  py dcmod.py info MOD                   what it needs, works with, shares and saves; who needs it in co-op
+  py dcmod.py on MOD | off MOD           turn a mod on (with what it needs) or off (with what needs it)
+  py dcmod.py profile [NAME]             the profiles, or change to one (Vanilla, Complete, ...: exactly its mods)
+  py dcmod.py profile save|delete NAME   keep the mods that are on now as NAME, or take NAME away
   py dcmod.py pack MOD [OUT.zip]         check, then pack a mod to share (default: <mods>/MOD.zip)
   py dcmod.py sounds [DIR]               export the game's sounds as WAV files to start from (ModManager/.sounds)
   py dcmod.py edits                      source files you edited by hand since the last build
@@ -60,9 +63,35 @@ def main(argv):
         on = set(mgr.state['enabled'])
         for i, m in enumerate(mgr.mods(), 1):
             print(f'{i:3}. [{"x" if m.id in on else " "}] {m.name}' + (f'  v{m.version}' if m.version else '') + f'  ({m.kind})')
+        print('profile: ' + (modkit.current_profile(mgr) or 'custom'))
         for level, name, msg in modkit.order_problems(mgr):
             print(f'{level}: {name} {msg}')
         return 0
+    if cmd == 'check' and rest == ['--on']:
+        report = modkit.check_selection(mgr)
+        for level, name, msg in report:
+            print(f'{level}: {name}: {msg}')
+        bad = any(level == modkit.ERROR for level, _, _ in report)
+        print('these mods do not go together as they are' if bad else 'the mods that are on go together')
+        return 1 if bad else 0
+    if cmd == 'info' and rest:
+        print('\n'.join(modkit.describe(mgr, find(mgr, rest[0]))))
+        return 0
+    if cmd == 'profile':
+        if not rest:
+            now = modkit.current_profile(mgr)
+            for name, (what, _) in {**modkit.BUILT_IN, **{n: ('yours', 0) for n in modkit.own_profiles(mgr)}}.items():
+                print(f'{"*" if name == now else " "} {name} ({len(modkit.profile_mods(mgr, name)[0])} mods): {what}')
+            return 0
+        if rest[0] in ('save', 'delete') and len(rest) > 1:
+            modkit.save_profile(mgr, rest[1], delete=rest[0] == 'delete')
+            return 0
+        if rest[0] not in modkit.BUILT_IN and rest[0] not in modkit.own_profiles(mgr):
+            sys.exit(f'no profile called "{rest[0]}" (see: py dcmod.py profile)')
+        missing = modkit.use_profile(mgr, rest[0])
+        if missing:
+            print(f'not installed here: {", ".join(missing)}')
+        return main(['list'])
     if cmd == 'check' and rest[:1] == ['--committed']:
         bad = modkit.check_committed(mgr, rest[1] if len(rest) > 1 else 'HEAD')
         print('the committed mods are fine' if not bad else f'{bad} problem(s) in the committed mods')
@@ -102,12 +131,13 @@ def main(argv):
             bad += level == modkit.ERROR
         warn_hand_edits(mgr)
         return 1 if bad else 0
-    if cmd == 'sort':
-        mgr.state['order'] = modkit.sorted_order(mgr)
+    if cmd == 'sort':                        # (kept for scripts: the list is always in an order the mods allow)
         mgr.save()
         return main(['list'])
     if cmd in ('on', 'off') and rest:
-        mgr.set_enabled(find(mgr, rest[0]).id, cmd == 'on')
+        others = mgr.set_enabled(find(mgr, rest[0]).id, cmd == 'on')
+        if others:
+            print(f'with it turned {cmd}: {", ".join(others)}')
         return main(['list'])
     if cmd == 'pack' and rest:
         m = find(mgr, rest[0])
@@ -145,8 +175,10 @@ def main(argv):
         return 0
     if cmd == 'build':
         with mgr.source_lock('dcmod build'):
-            mgr.apply_code()
-            mgr.build(run_cmd)
+            if mgr.apply_code() or mgr.needs_build():
+                mgr.build(run_cmd)
+            else:
+                print('the game is built with exactly these mods already')
         return 0
     if cmd == 'play':
         for level, name, msg in modkit.order_problems(mgr):

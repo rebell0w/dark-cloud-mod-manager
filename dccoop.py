@@ -39,19 +39,25 @@ COOP_URL, COOP_TAG = 'https://github.com/Jepjr/Dark-Cloud-Co-op.git', 'v0.3.1'
 CHRONICLE_URL, CHRONICLE_PIN = 'https://github.com/TheMoonPeople/Chronicle.git', '9418a5506e2a08e7739aa68d70841df6bc516201'
 INSTALL = 'Dark Cloud Co-op Graphics'   # the folder players already have (their saves are in it)
 SHIPPED = ['FEATURES.md', 'README.md', 'Play Dark Cloud Co-op.exe', 'Set up Steam.bat', 'Make HD texture data.bat',
-           'VERSION.txt', 'game', 'launcher/make-gfx-data.ps1', 'launcher/crash-report.ps1', 'launcher/steam-setup.ps1', 'data']
+           'VERSION.txt', 'game', 'launcher/make-gfx-data.ps1', 'launcher/crash-report.ps1', 'launcher/steam-setup.ps1',
+           'launcher/update.ps1', 'data']
 CODE_DATA = 200 << 20                  # a code mod's data under this rides along too (Companions' models)
 SMALL_DATA = 20 << 20                   # mods' data under this rides in the folder for friends without the Mod Manager
 
 
 def plan(mgr):
-    """([(mod, 'coop/' or 'own')], [(mod, why)]) for the enabled mods, in load order."""
+    """([(mod, 'coop/' or 'own')], [(mod, why)]) for the enabled mods, in the order code goes on (core.code_order):
+    two players with the same mods have the same game, however their lists are sorted. Mods without code come after:
+    the pictures one player has must not change the order of the code."""
     inn, out = [], []
-    for m in mgr.enabled_mods():
-        meta = _meta(m)
-        missing = [r for r in meta.get('requires', []) if r not in {x.id for x, _ in inn}]
+    on = list(mgr.enabled_mods())
+    for m in core.code_order(m for m in on if m.has_code) + core.code_order(m for m in on if not m.has_code):
+        meta = m.meta
+        missing = [r for r in core.names(meta, 'requires') if r not in {x.id for x in on} - {x.id for x, _ in out}]
         if missing:
             out.append((m, f'needs {", ".join(missing)}'))
+        elif meta.get('multiplayer') == 'none':
+            out.append((m, 'single player only'))
         elif os.path.isdir(os.path.join(m.folder, 'coop')):
             inn.append((m, 'coop/'))
         elif meta.get('coop') is True or not m.has_code:
@@ -61,12 +67,10 @@ def plan(mgr):
     return inn, out
 
 
-def _meta(m):
-    try:
-        with open(os.path.join(m.folder, 'mod.json'), encoding='utf-8-sig') as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+def _services(inn):
+    """The shared engine services (services/, see dcmm_core) the mods use that the co-op's base does not have yet."""
+    used = {s for m, _ in inn for s in core.names(m.meta, 'services')} - {'added_models'}   # (that: coop/base/model_swap.patch)
+    return [os.path.join(core.SERVICES, s + '.patch') for s in sorted(used)]
 
 
 def _patches(folder):
@@ -99,12 +103,15 @@ def _apply(stage, pf, label):
 def stage(mgr, root, log=print):
     """Put the mods into the co-op source tree at root (the build script's stage)."""
     inn, out = plan(mgr)
-    ids = {m.id for m, _ in inn}
+    ids = {m.id: m for m, _ in inn}
     # The Mod Manager's base engine (base/chronicle-base.patch) in its co-op version, before the mods as in single
     # player: mods' own models (.mod.gltf), skinned meshes, animations and added scene objects.
     for pf in _patches(os.path.join(HERE, 'coop', 'base')):
         _apply(root, pf, f'Mod Manager base / {os.path.basename(pf)}')
         log(f'  Mod Manager base: {os.path.basename(pf)}')
+    for pf in _services(inn):
+        _apply(root, pf, f'Shared service / {os.path.basename(pf)}')
+        log(f'  Shared service: {os.path.basename(pf)}')
     for m, how in inn:
         coop = os.path.join(m.folder, 'coop')
         src = os.path.join(coop, 'source') if how == 'coop/' and os.path.isdir(os.path.join(coop, 'source')) else m.source_dir
@@ -114,7 +121,7 @@ def stage(mgr, root, log=print):
             shutil.copyfile(os.path.join(src, rel), dst)
         own = m.patch_files()
         if how == 'coop/':
-            keep = _meta(m).get('coop')
+            keep = m.meta.get('coop')
             own = [p for p in own if isinstance(keep, list) and os.path.basename(p) in keep] + _patches(coop)
         for pf in own:
             _apply(root, pf, f'{m.name} / {os.path.basename(pf)}')
@@ -123,7 +130,7 @@ def stage(mgr, root, log=print):
     for m, how in inn:
         with_dir = os.path.join(m.folder, 'coop' if how == 'coop/' else 'patches', 'with')
         for other in sorted(os.listdir(with_dir)) if os.path.isdir(with_dir) else []:
-            if other in ids:
+            if other in ids and m.fits_version(ids, other):
                 for pf in _patches(os.path.join(with_dir, other)):
                     _apply(root, pf, f'{m.name} / with {other} / {os.path.basename(pf)}')
                     log(f'  {m.name}: with {other}: {os.path.basename(pf)}')
@@ -132,19 +139,26 @@ def stage(mgr, root, log=print):
 
 
 def fingerprint(inn):
-    """One line per code file the co-op build can read from the mods: '<sha256> <mod>/<path>', in load order."""
+    """One line per file the players' games must have alike: '<sha256> <mod>/<path>', in the order code goes on. That is
+    all code, and the data, tables and text of mods that change the game. The pictures and models of the others
+    ("multiplayer": "client" or "picture") are each player's own affair."""
     import hashlib
     lines = []
+
+    def sha(p):
+        with open(p, 'rb') as f:
+            return hashlib.sha256(f.read().replace(b"\r\n", b"\n")).hexdigest()  # CRLF or LF checkouts match
     for rel in core.walk_files(os.path.join(HERE, 'coop', 'base')) if os.path.isdir(os.path.join(HERE, 'coop', 'base')) else []:
-        with open(os.path.join(HERE, 'coop', 'base', rel), 'rb') as f:
-            lines.append(f'{hashlib.sha256(f.read().replace(b"\r\n", b"\n")).hexdigest()} base/{rel}')
+        lines.append(f'{sha(os.path.join(HERE, "coop", "base", rel))} base/{rel}')
+    lines += [f'{sha(p)} services/{os.path.basename(p)}' for p in _services(inn)]
     for m, how in inn:
+        if not m.has_code and m.meta.get('multiplayer') == 'client':
+            continue                         # HD Textures and the like: one player may have them and another not
         lines.append(f'mod {m.id} {how}')
-        for sub in ('patches', 'source', 'coop'):
+        for sub in ('patches', 'source', 'coop') + (('data', 'datapack', 'lang') if m.meta.get('multiplayer', 'all') == 'all' else ()):
             root = os.path.join(m.folder, sub)
             for rel in core.walk_files(root) if os.path.isdir(root) else []:
-                with open(os.path.join(root, rel), 'rb') as f:
-                    lines.append(f'{hashlib.sha256(f.read().replace(b"\r\n", b"\n")).hexdigest()} {m.id}/{sub}/{rel}')  # CRLF or LF checkouts match
+                lines.append(f'{sha(os.path.join(root, rel))} {m.id}/{sub}/{rel}')
     return '\n'.join(lines) + '\n'
 
 
@@ -206,6 +220,10 @@ def build(mgr, log=print):
     with open(os.path.join(coop, 'build', 'mods.txt'), 'w', encoding='utf-8', newline='\n') as f:
         f.write(fingerprint(inn))
     allow_state(coop, inn)
+    # What the game tells a friend who can't join: the mods fingerprint() compares, by name (coop/base/mods_list.patch).
+    with open(os.path.join(coop, 'src', 'coop', 'coop_mods_list.inc'), 'w', encoding='utf-8', newline='\n') as f:
+        f.writelines('{%s, %s},\n' % (json.dumps(m.name), json.dumps(str(m.version))) for m, _ in inn
+                     if m.has_code or m.meta.get('multiplayer') != 'client')
     args = ['pwsh', '-NoProfile', '-File', os.path.join(coop, 'build', 'build.ps1'),
             '-Root', os.path.join(mgr.chronicle, '.kazarov', 'windows')]
     if os.path.isfile(os.path.join(coop, 'game', 'dcdata.exe')):
@@ -225,6 +243,19 @@ def build(mgr, log=print):
     install(mgr, coop, inn, out, version, content, log)
 
 
+def shaders(inn, out):
+    """The shader pack a mod brings (its folder with shaders/pack.cfg), made beside the game's exe, where the game looks for it."""
+    import dcshaders
+    shutil.rmtree(out, ignore_errors=True)
+    for m, _ in inn:
+        for name in sorted(os.listdir(m.folder)):
+            if os.path.isfile(os.path.join(m.folder, name, 'shaders', 'pack.cfg')):
+                if dcshaders.main(['build', os.path.join(m.folder, name), '--out', out]):
+                    raise core.PatchError(f'the shader pack {name} did not build')
+                shutil.rmtree(os.path.join(out, 'src'), ignore_errors=True)  # only for finding faults
+                return
+
+
 def install(mgr, coop, inn, out, version, content, log=print):
     dst = os.path.join(mgr.chronicle, 'mods', INSTALL)
     data = os.path.join(coop, 'data')
@@ -240,6 +271,9 @@ def install(mgr, coop, inn, out, version, content, log=print):
                 if src is not None:
                     os.makedirs(os.path.dirname(os.path.join(data, rel)), exist_ok=True)
                     shutil.copyfile(src, os.path.join(data, rel))
+    shaders(inn, os.path.join(coop, 'game', 'shaderpack'))
+    if os.path.isdir(os.path.join(dst, 'game', 'shaderpack')):
+        shutil.rmtree(os.path.join(dst, 'game', 'shaderpack'))
     exe = os.path.join(coop, 'game', 'darkcloud.exe')
     with open(os.path.join(coop, 'VERSION.txt'), 'w', encoding='utf-8') as f:
         f.write(f'Dark Cloud Co-op {COOP_TAG}, modded: {version}\n'

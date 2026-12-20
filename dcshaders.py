@@ -20,7 +20,7 @@ import sys
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CHRONICLE = os.path.join(os.path.dirname(HERE), 'Chronicle')
+CHRONICLE = os.environ.get('CHRONICLE') or os.path.join(os.path.dirname(HERE), 'Chronicle')
 DEFAULT_OUT = os.path.join(CHRONICLE, 'port', 'build', 'windows-x64-release', 'shaderpack')
 GLSLANG = os.path.join(CHRONICLE, '.kazarov', 'windows', 'deps', 'glslang', 'bin', 'glslang.exe')
 
@@ -33,7 +33,9 @@ BINDINGS.update({'gcolor': 1, 'gdepth': 2, 'gnormal': 3, 'composite': 4,
                  'shadowtex0': 20, 'shadow': 20, 'watershadow': 20, 'shadowtex1': 21,
                  'shadowcolor0': 22, 'shadowcolor': 22, 'shadowcolor1': 23, 'noisetex': 24,
                  # Dark Cloud packs only: surfaces without the game's lighting, their world normals (w 1 where known), the raw frame.
-                 'dc_albedo': 27, 'dc_normal': 28, 'dc_frame': 29})
+                 'dc_albedo': 27, 'dc_normal': 28, 'dc_frame': 29,
+                 # The game's light on each surface (w its fog, 1 clear), the water's normals (w 1 on water) and depthtex0 with the water in it.
+                 'dc_lit': 36, 'dc_water': 37, 'dc_water_depth': 38})
 DUMMY_BINDING = 25
 SCENE_BINDING = 35  # the scene's acceleration structure, with ray tracing on
 CUSTOM_BINDINGS = range(31, 35)  # the pack's customTexture samplers, in shaders.properties order
@@ -56,8 +58,15 @@ UNIFORMS = """\
     int moonPhase; int hideGUI; int heldItemId; int heldBlockLightValue;
     ivec2 eyeBrightness; ivec2 eyeBrightnessSmooth;
     int dc_light_count; int dc_light_pad0; int dc_light_pad1; int dc_light_pad2;
-    vec4 dc_lights[32];
+    vec4 dc_lights[32]; vec4 dc_light_color[32];
+    vec4 dc_weather; vec4 dc_sun; vec4 dc_key; vec4 dc_ambient; vec4 dc_fog_color; vec4 dc_fog;
+    vec4 dc_p[96];
+    vec4 dc_room; vec4 dc_windows[32];
 """
+# A Dark Cloud pack's shaders/pack.cfg: engine directives taken over as they are (shaderpack.cpp lists them). Each
+# "param" or "option" NAME is p_NAME in the shaders, as wide as the values given. Its looks go along: LOOKS.
+DIRECTIVES = ('param', 'option', 'scale', 'when', 'sunpath', 'worldonly')
+LOOKS = re.compile(r'(regions|quality|styles/[^/]+)\.txt')
 # Dark Cloud packs: dc_lights are the torches nearest the eye (xyz camera-relative blocks, w strength).
 KNOWN_UNIFORMS = set(re.findall(r'\b(\w+)(?:\[\d+\])?;', UNIFORMS))
 
@@ -501,7 +510,25 @@ def preprocess(text, stage, scratch):
     return out[start:]
 
 
-def translate(text, stage, locations, notes, shadows, custom=(), gbuffers=False, water=None, textures=None):
+def pack_directives(text):
+    """pack.cfg's lines, and the GLSL defines that name its params."""
+    lines, defines = [], []
+    for line in text.splitlines():
+        words = line.split('#')[0].split()
+        if not words:
+            continue
+        if words[0] not in DIRECTIVES:
+            raise SystemExit(f'pack.cfg: unknown line "{line.strip()}"')
+        lines.append(' '.join(words))
+        if words[0] in ('param', 'option'):
+            swizzle = {1: '.x', 2: '.xy', 3: '.xyz', 4: ''}[len(words) - 2]
+            defines.append(f'#define p_{words[1]} dc_p[{len(defines)}]{swizzle}')
+    if len(defines) > 96:
+        raise SystemExit(f'pack.cfg: {len(defines)} params, the engine takes 96')
+    return lines, '\n'.join(defines) + '\n'
+
+
+def translate(text, stage, locations, notes, shadows, custom=(), gbuffers=False, water=None, textures=None, params=''):
     """One stage to Vulkan GLSL. locations: varying name -> location, shared by the pass's two stages.
     custom: custom_uniforms() of the pack's shaders.properties. gbuffers: the per-pixel gbuffers program;
     water: also, the block id of water when it is the per-water-pixel gbuffers_water.
@@ -596,7 +623,7 @@ def translate(text, stage, locations, notes, shadows, custom=(), gbuffers=False,
 
     # Lines already carrying layout() keep it; DECL only sees declarations that start with the qualifier.
     text = DECL.sub(decl, text)
-    header = PREAMBLE
+    header = PREAMBLE + params
     if water is not None:
         header += f'#define KZ_WATER\n#define KZ_ENTITY {water}.0\n'
     if gbuffers:
@@ -712,6 +739,12 @@ def build(source, out_dir, options=None):
     custom_notes = set()
     sun_path = None
     shadow_size, shadow_distance, reads_shadow = 2048, 160.0, False  # OptiFine's default distance
+    directives, params = pack_directives(files.get('pack.cfg', ''))
+    for rel, text in files.items():
+        if LOOKS.fullmatch(rel):
+            os.makedirs(os.path.dirname(os.path.join(out_dir, rel)), exist_ok=True)
+            with open(os.path.join(out_dir, rel), 'w', encoding='utf-8') as f:
+                f.write(text)
     custom = custom_uniforms(files.get('shaders.properties', ''), custom_notes)
     textures, texture_lines = pack_textures(source, files.get('shaders.properties', ''), out_dir, report)
     if custom:
@@ -765,8 +798,8 @@ def build(source, out_dir, options=None):
         if m:
             shadow_distance = float(m.group(1))
         water = water_id if is_water else None
-        vert, vert_samplers = translate(vsh, 'vert', locations, notes, shadows, custom, is_gb, water, textures)
-        frag, frag_samplers = translate(fsh, 'frag', locations, notes, shadows, custom, is_gb, water, textures)
+        vert, vert_samplers = translate(vsh, 'vert', locations, notes, shadows, custom, is_gb, water, textures, params)
+        frag, frag_samplers = translate(fsh, 'frag', locations, notes, shadows, custom, is_gb, water, textures, params)
         ok = True
         for stage, glsl in (('vert', vert), ('frag', frag)):
             path = os.path.join(src_dir, f'{name}.{stage}')
@@ -786,7 +819,7 @@ def build(source, out_dir, options=None):
             rt_src = re.sub(r'^(\s*#\s*version[^\n]*\n)', r'\g<1>#define DC_RAYTRACE 1\n', rt_src, count=1, flags=re.M)
             try:
                 rt_src = preprocess(rt_src, 'frag', os.path.join(src_dir, f'{name}.rt.pre.frag'))
-                rt_frag, _ = translate(rt_src, 'frag', dict(locations), set(), set(), custom, False, None, textures)
+                rt_frag, _ = translate(rt_src, 'frag', dict(locations), set(), set(), custom, False, None, textures, params)
                 # Ray queries need GLSL 460.
                 rt_frag = rt_frag.replace('#version 450\n', '#version 460\n#extension GL_EXT_ray_query : require\n', 1)
                 path = os.path.join(src_dir, f'{name}.rt.frag')
@@ -825,7 +858,8 @@ def build(source, out_dir, options=None):
     header = ['buffers ' + ' '.join(map(str, sorted(used))), 'clear 1 1 1 1 1']
     if keep:
         header.append('keep ' + ' '.join(map(str, sorted(keep))))
-    if sun_path is not None:
+    header += directives
+    if sun_path is not None and not any(d.startswith('sunpath') for d in directives):
         header.append(f'sunpath {sun_path:g}')
     header += rt_lines
     if reads_shadow:

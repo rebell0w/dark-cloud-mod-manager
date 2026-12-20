@@ -3,15 +3,26 @@ share, turn edits made in the Chronicle source into a mod's patch, and read the 
 
 mod.json (every key optional except name):
   name, version, author, description
-  requires      ["Other Mod", ...]   mods that must be on (and load before this one)
+  id            the mod's folder name, so a renamed folder is noticed (others find the mod by that name)
+  requires      ["Other Mod", ...]   mods that must be on (turned on with this one; load before it)
+  optional      ["Other Mod", ...]   mods it does more with when they are on (patches/with/<Other Mod>/ counts by itself)
   load_after    ["Other Mod", ...]   if those are on, they load before this one
   incompatible  ["Other Mod", ...]   must not be on together with this one
+  versions      {"Other Mod": ">=0.7, <1"}   which versions of a required or optional mod fit
+  services      ["added_models", ...]   engine additions it uses that the Mod Manager brings (ModManager/services)
+  chronicle     "9418a55"            the Chronicle commit its code is made for (or a list)
+  multiplayer   "client" only you see it, friends need nothing; "all" every player needs it (the co-op build carries
+                it); "host" only the host's copy counts; "none" single player only
+  save          {"keeps": what it stores and where, "off": what happens to a save when the mod is turned off,
+                 "warn": true if that deserves a warning first}
+  tags          [fix, qol, graphics, gameplay, world, tool, creation-kit, example]: what the built-in profiles pick by
   url           where the mod comes from
 Names are the mod's folder names, as the Mod Manager lists them.
 """
 import contextlib
 import datetime
 import difflib
+import functools
 import io
 import json
 import os
@@ -27,68 +38,246 @@ import soundkit
 ERROR, WARN, INFO = 'error', 'warning', 'info'
 META_KEYS = {'name': str, 'version': str, 'author': str, 'description': str, 'url': str,
              'requires': list, 'load_after': list, 'incompatible': list, 'music_tracks': list,
+             'id': str, 'optional': list, 'versions': dict, 'services': list, 'chronicle': (str, list),
+             'multiplayer': str, 'save': str, 'tags': list,
              'coop': (bool, list)}  # dccoop.py: true, or the names of its own patches that fit Dark Cloud Co-op as they are
 SKIP_IN_PACK = ('_off', '__pycache__', '.git', '.dcck')
+PLAYERS = {'client': 'only you see it; friends need not have it',
+           'picture': 'changes only the picture, but is in the co-op program, which is the same for everyone',
+           'all': 'changes the game: every player needs it', 'host': 'only the host\'s copy counts',
+           'none': 'single player only'}
+TAGS = ('fix', 'qol', 'graphics', 'gameplay', 'world', 'tool', 'creation-kit', 'example')
 SOURCE_ROOTS = ('port/src', 'port/include', 'ps2', 'tools', 'port/CMakeLists.txt', 'CMakeLists.txt')
 SOURCE_EXT = ('.c', '.cc', '.cpp', '.h', '.hpp', '.inl', '.txt', '.cmake', '.json', '.glsl', '.vert', '.frag', '.py')
 
 
 def meta_of(mod):
-    try:
-        with open(os.path.join(mod.folder, 'mod.json'), encoding='utf-8-sig') as f:
-            meta = json.load(f)
-        return meta if isinstance(meta, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return mod.meta
 
 
-def _names(meta, key):
-    v = meta.get(key, [])
-    return [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+_names = core.names
 
 
 # ---------------------------------------------------------------- dependencies and load order
 
+def _chronicle(mgr):
+    """The Chronicle commit this Mod Manager builds on."""
+    try:
+        return _json(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'base', 'base.json'))['chronicle']['commit']
+    except (OSError, ValueError, KeyError, TypeError):
+        return ''
+
+
 def order_problems(mgr):
-    """[(level, mod name, message)] for the enabled set: missing or off requirements, incompatible pairs, order."""
+    """[(level, mod name, message)] for the enabled set: what is missing, off, of the wrong version or cannot be together."""
     mods = {m.id: m for m in mgr.mods()}
-    order = [m.id for m in mgr.mods()]
     on = set(mgr.state['enabled'])
+    place = {mid: i for i, mid in enumerate(mods)}
+    commit = _chronicle(mgr)
     out = []
-    for mid in order:
+    for mid, mod in mods.items():
         if mid not in on:
             continue
-        meta = meta_of(mods[mid])
-        name = mods[mid].name
+        meta, name = mod.meta, mod.name
+
+        def version(other, level, how):
+            want = mod.wants_version(other)
+            try:
+                if not core.version_ok(mods[other].version, want):
+                    out.append((level, name, f'{how} "{other}" {want}, and {mods[other].version or "one without a version"} '
+                                             'is installed - update ' + ('it' if level == ERROR else 'it to have them work together')))
+            except ValueError as e:
+                out.append((ERROR, name, f'mod.json: "versions" for "{other}": {e}'))
+        if mod.broken:
+            out.append((ERROR, name, f'mod.json cannot be read: {mod.broken}'))
         for req in _names(meta, 'requires'):
             if req not in mods:
                 out.append((ERROR, name, f'needs the mod "{req}", which is not installed'))
             elif req not in on:
                 out.append((ERROR, name, f'needs "{req}" to be on'))
-            elif order.index(req) > order.index(mid):
-                out.append((WARN, name, f'should be below "{req}" in the list (it builds on it)'))
-        for after in _names(meta, 'load_after'):
-            if after in on and order.index(after) > order.index(mid):
-                out.append((WARN, name, f'should be below "{after}" in the list'))
+            else:
+                version(req, ERROR, 'needs')
+        for other in mod.integrates():
+            if other in on and other not in _names(meta, 'requires'):
+                version(other, WARN, 'works with')
+        for after in _names(meta, 'requires') + _names(meta, 'load_after'):
+            if after in on and place[after] > place[mid]:   # the list is kept sorted: only a circle can do this
+                out.append((ERROR, name, f'and "{after}" each ask to load after the other (through "requires" / "load_after")'))
         for bad in _names(meta, 'incompatible'):
             if bad in on:
                 out.append((ERROR, name, f'does not work together with "{bad}" - turn one of them off'))
+        for service in _names(meta, 'services'):
+            if not os.path.isfile(os.path.join(core.SERVICES, service + '.patch')):
+                out.append((ERROR, name, f'needs the engine service "{service}", which this Mod Manager does not have - update it'))
+        made_for = meta.get('chronicle') or []
+        made_for = [made_for] if isinstance(made_for, str) else made_for
+        if commit and made_for and not any(commit.startswith(str(c)) for c in made_for):
+            out.append((ERROR, name, f'is made for Chronicle {", ".join(map(str, made_for))}; this is {commit[:7]}'))
     return out
 
 
 def sorted_order(mgr):
-    """The load order with every requires / load_after satisfied where possible, otherwise as it was (stable)."""
+    """The list with every requires / load_after satisfied (mods() keeps it so)."""
+    return [m.id for m in mgr.mods()]
+
+
+def shared_files(mgr):
+    """[(level, winner, loser, how many, one of them)]: data files two turned-on mods both bring. Meant when the winner
+    names the loser in "load_after" or "requires"; otherwise only the list's order decides, which is worth saying."""
+    owners, text = {}, {}
+    for m in mgr.enabled_mods():
+        for rel, _ in m.content():
+            owners.setdefault(rel.lower(), []).append(m)
+        for rel in m.pack_files():
+            owners.setdefault('datapack/' + rel.lower(), []).append(m)
+        for lf in m.lang_files():
+            try:
+                ids = _json(os.path.join(m.lang_dir, lf))
+            except (OSError, ValueError):
+                continue
+            for k, v in ids.items() if isinstance(ids, dict) else []:
+                text.setdefault(f'text {lf[:-5]}/{k}', []).append((m, v))
+    owners.update({k: [m for m, _ in v] for k, v in text.items() if len({str(x) for _, x in v}) > 1})
+    pairs = {}
+    for rel, ms in owners.items():
+        for loser in ms[:-1]:
+            pairs.setdefault((ms[-1].id, loser.id), []).append(rel)
     mods = {m.id: m for m in mgr.mods()}
-    order = list(mods)
-    before = {mid: {d for d in _names(meta_of(m), 'requires') + _names(meta_of(m), 'load_after') if d in mods}
-              for mid, m in mods.items()}
-    out, placed = [], set()
-    while len(out) < len(order):
-        ready = [m for m in order if m not in placed and before[m] <= placed]
-        nxt = ready[0] if ready else next(m for m in order if m not in placed)  # a cycle: keep the user's order
-        out.append(nxt)
-        placed.add(nxt)
+    out = []
+    for (w, l), rels in sorted(pairs.items()):
+        meant = l in _names(mods[w].meta, 'load_after') + _names(mods[w].meta, 'requires')
+        out.append((INFO if meant else WARN, w, l, len(rels), min(rels)))
     return out
+
+
+def check_selection(mgr, log=None):
+    """Everything about the turned-on mods as a set: [(level, mod name, message)]. The code mods are put together in
+    memory exactly as a build does; nothing on disk changes."""
+    out = order_problems(mgr)
+    mgr.reload_state(core.Manager.CODE_KEYS)
+    _, problems = apply_in_memory(mgr.enabled_mods(), lambda rel: clean_source(mgr, rel))
+    out += [(ERROR, p.split(' / ')[0], 'does not fit on the others: ' + p) for p in problems]
+    mods = {m.id: m for m in mgr.mods()}
+    for level, w, l, n, one in shared_files(mgr):
+        out.append((level, mods[w].name, f'replaces {n} file(s) "{mods[l].name}" brings too (e.g. {one})' +
+                    ('' if level == INFO else ': the one lower in the list wins')))
+    return out
+
+
+def describe(mgr, mod):
+    """[lines] on how a mod stands with the others: what it needs, works with, shares, saves, and who needs it in co-op."""
+    mods = {m.id: m for m in mgr.mods()}
+    on = {m.id for m in mgr.enabled_mods()}
+
+    def state(i):
+        if i not in mods:
+            return 'not installed'
+        try:
+            fits = core.version_ok(mods[i].version, mod.wants_version(i))
+        except ValueError:
+            fits = True
+        return ('on' if i in on else 'off') + ('' if fits else f', but {mod.wants_version(i)} is wanted and this is {mods[i].version}')
+    needs = _names(mod.meta, 'requires')
+    out = ['Needs: ' + (', '.join(f'{i} ({state(i)})' for i in needs) if needs else 'nothing else, it works on its own')]
+    extra = [i for i in mod.integrates() if i not in needs]
+    if extra:
+        out.append('Works together with, when both are on: ' + ', '.join(f'{i} ({state(i)})' for i in extra))
+    users = mgr.needed_by(mod.id)
+    if users:
+        out.append('Needed by: ' + ', '.join(users))
+    bad = _names(mod.meta, 'incompatible')
+    if bad:
+        out.append('Cannot be on with: ' + ', '.join(bad))
+    if mod.kind != 'Empty':
+        out.append('In co-op: ' + PLAYERS.get(mod.meta.get('multiplayer'), 'not said by the mod'))
+    if mod.meta.get('save'):
+        out.append('Saves: ' + str(mod.meta['save']))
+    for level, w, l, n, one in shared_files(mgr) if mod.id in on else []:
+        if mod.id in (w, l):
+            out.append(f'Shares {n} file(s) with {l if w == mod.id else w}: {w} wins' +
+                       (', as it asks to' if level == INFO else f' because it is lower in the list (e.g. {one})'))
+    return out
+
+
+# ---------------------------------------------------------------- profiles
+
+# name: (what it is for, the tags it takes; None: every mod that can be on together, 'coop': those fit for co-op)
+BUILT_IN = {
+    'Vanilla': ('the game as it was, no mods', ()),
+    'Vanilla+': ('bug fixes and conveniences', ('fix', 'qol')),
+    'Remastered': ('graphics only', ('fix', 'graphics')),
+    'Expanded': ('more to do, the original look', ('fix', 'qol', 'gameplay')),
+    'Open World': ('one land joining the towns, with the graphics that suit it', ('fix', 'qol', 'graphics', 'world')),
+    'Multiplayer': ('everything that works in co-op', 'coop'),
+    'Complete': ('everything that works together', None),
+}
+
+
+def _profile_path(mgr):
+    return os.path.join(mgr.home, 'profiles.json')
+
+
+def own_profiles(mgr):
+    """The player's own: {name: {"enabled": [...], "order": [...]}}."""
+    try:
+        doc = _json(_profile_path(mgr))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in doc.items() if isinstance(v, dict) and isinstance(v.get('enabled'), list)} if isinstance(doc, dict) else {}
+
+
+def profile_mods(mgr, name):
+    """(the mods profile `name` turns on, those it names that are not installed)."""
+    mods = {m.id: m for m in mgr.mods()}
+    own = own_profiles(mgr).get(name)
+    if own is not None:
+        ids = [i for i in own['enabled'] if isinstance(i, str)]
+        return mgr.with_requirements(ids), sorted(set(ids) - set(mods))
+    want = BUILT_IN[name][1]
+    out = set()
+    for mid, m in mods.items():
+        tags = _names(m.meta, 'tags')
+        if 'example' in tags or not (
+                want is None or want == 'coop' and m.meta.get('multiplayer', 'none') != 'none' or want != 'coop' and set(tags) & set(want)):
+            continue
+        more = mgr.with_requirements([mid], mods)
+        missing = any(r not in mods for i in more for r in _names(mods[i].meta, 'requires'))
+        both = out | more
+        if not missing and m.kind != 'Empty' and not any(b in both for i in both for b in _names(mods[i].meta, 'incompatible')):
+            out = both
+    return out, []
+
+
+def current_profile(mgr):
+    """The profile whose mods are the ones turned on, or ''."""
+    on = {m.id for m in mgr.enabled_mods()}
+    return next((n for n in [*own_profiles(mgr), *BUILT_IN] if profile_mods(mgr, n)[0] == on), '')
+
+
+def use_profile(mgr, name):
+    """Turns on exactly the profile's mods (and puts the list in its order). -> names of mods it wants that are not installed."""
+    mgr.reload_state()
+    ids, missing = profile_mods(mgr, name)
+    order = own_profiles(mgr).get(name, {}).get('order')
+    if isinstance(order, list):
+        mgr.state['order'] = [i for i in order if isinstance(i, str)] + [i for i in mgr.state['order'] if i not in order]
+    mgr.set_selection(ids)
+    return missing
+
+
+def save_profile(mgr, name, delete=False):
+    """Keeps the mods that are on now, and the list's order, as the player's profile `name` (or takes it away)."""
+    name = name.strip()
+    if not name or name in BUILT_IN:
+        raise core.PatchError(f'"{name}" is a built-in profile: pick another name' if name else 'a profile needs a name')
+    doc = own_profiles(mgr)
+    if delete:
+        doc.pop(name, None)
+    else:
+        doc[name] = {'enabled': [m.id for m in mgr.enabled_mods()], 'order': [m.id for m in mgr.mods()]}
+    with open(_profile_path(mgr) + '.tmp', 'w', encoding='utf-8') as f:
+        json.dump(doc, f, indent=1, ensure_ascii=False)
+    os.replace(_profile_path(mgr) + '.tmp', _profile_path(mgr))
 
 
 # ---------------------------------------------------------------- checking a mod
@@ -202,36 +391,50 @@ def _check_table(ref, doc, label, report):
                 report(ERROR, f'{label}: record {i} "{k}" should be a {_shape(fields[k])}, not a {_shape(v)}')
 
 
-def _required_source(mgr, mod):
-    """{source file: text} as the mods `mod` requires (and those they require) leave it; what does not fit is their own check's to say."""
-    by_id, out = {m.id: m for m in mgr.mods()}, {}
+def _picture_sizes(doc_path):
+    """{picture name: (w, h) of its first level} that a textures/*.json beside its PNGs describes."""
+    out = {}
+    for entry in _json(doc_path).get('entries', []):
+        for picture in entry.get('pictures', []) if isinstance(entry, dict) else []:
+            level = (picture.get('levels') or [None])[0] if isinstance(picture, dict) else None
+            path = os.path.join(os.path.dirname(doc_path), *level.split('/')) if isinstance(level, str) else ''
+            if os.path.isfile(path):
+                out.setdefault(entry.get('name'), _png_size(path))
+    return out
 
-    def add(mid, seen):
-        if mid not in by_id or mid in seen:
-            return
-        seen.add(mid)
-        m = by_id[mid]
-        for r in _names(meta_of(m), 'requires'):
-            add(r, seen)
-        for rel in m.source_files():
-            out[rel] = core.read_text(os.path.join(m.source_dir, *rel.split('/')))
-        for pf in m.patch_files():
-            try:
-                parsed = core.parse_patch(core.read_text(pf))
-            except core.PatchError:
-                continue
-            for old, new, hunks in parsed:
-                rel = core.strip_prefix(new)
-                text = '' if core.strip_prefix(old) is None else out[rel] if rel in out else clean_source(mgr, rel) if rel else None
-                try:
-                    if text is not None:
-                        out[rel] = core.apply_hunks(text, hunks, rel)
-                except core.PatchError:
-                    pass
 
-    seen = {mod.id}
-    for r in _names(meta_of(mod), 'requires'):
-        add(r, seen)
+_PICTURE_DOC = re.compile(r'([A-Za-z0-9+]+_img)-[0-9a-f]{16}\.json$')
+
+
+@functools.lru_cache(None)
+def _game_pictures(base):
+    """{an image file's name ("c04cat_img"): the game's textures/*.json for it}"""
+    out = {}
+    for rel in core.walk_files(os.path.join(base, 'textures')):
+        m = _PICTURE_DOC.search(rel)
+        if m:
+            out.setdefault(m.group(1), []).append(os.path.join(base, 'textures', *rel.split('/')))
+    return out
+
+
+def bigger_pictures(base, mod):
+    """New pictures of the mod (for its own models) that are bigger than the place the game has for them:
+    without HD Texture Loader the game stops when it loads one."""
+    out = []
+    for rel in mod.data_files():
+        m = _PICTURE_DOC.search(rel)
+        if not m or not rel.startswith('textures/') or os.path.isfile(os.path.join(base, *rel.split('/'))):
+            continue
+        try:
+            mine = _picture_sizes(os.path.join(mod.data_dir, *rel.split('/')))
+            theirs = [_picture_sizes(p) for p in _game_pictures(base).get(m.group(1), [])]
+        except (OSError, ValueError, AttributeError):
+            continue
+        for name, size in mine.items():
+            game = {t[name] for t in theirs if t.get(name)}
+            if size and game and size not in game:
+                places = ' or '.join(f'{w}x{h}' for w, h in sorted(game))
+                out.append(f'{rel}: {name} is {size[0]}x{size[1]}, the game has {places} for it')
     return out
 
 
@@ -260,12 +463,32 @@ def check_mod(mgr, mod):
             if k not in META_KEYS:
                 report(WARN, f'mod.json: "{k}" is not a key the tools know ({", ".join(META_KEYS)})')
             elif not isinstance(v, META_KEYS[k]):
-                report(ERROR, f'mod.json: "{k}" should be ' + ('true or a list of patch names' if k == 'coop' else
-                                                                 f'a {"list of mod names" if META_KEYS[k] is list else "text"}'))
+                report(ERROR, f'mod.json: "{k}" should be ' + ('true or a list of patch names' if k == 'coop' else 'a ' + {
+                    list: 'list of names', dict: 'JSON object'}.get(META_KEYS[k], 'text')))
         if meta and not meta.get('version'):
             report(WARN, 'mod.json: no "version" - players cannot tell an update from the old one')
+        if meta.get('id', mod.id) != mod.id:
+            report(ERROR, f'mod.json: this is the mod "{meta["id"]}", so its folder must have that name (it is "{mod.id}"): '
+                          'other mods find it by it')
+        if meta.get('multiplayer') is None:
+            report(WARN, f'mod.json: no "multiplayer" - say who needs it in co-op ({", ".join(PLAYERS)})')
+        elif meta['multiplayer'] not in PLAYERS:
+            report(ERROR, f'mod.json: "multiplayer" is one of {", ".join(PLAYERS)}')
+        for t in _names(meta, 'tags'):
+            if t not in TAGS:
+                report(WARN, f'mod.json: no profile picks by the tag "{t}" ({", ".join(TAGS)})')
+        for other, want in (meta.get('versions') if isinstance(meta.get('versions'), dict) else {}).items():
+            try:
+                core.version_ok('1', want if isinstance(want, str) else '?')
+            except ValueError as e:
+                report(ERROR, f'mod.json: "versions" for "{other}": {e}')
+        for service in _names(meta, 'services'):
+            if not os.path.isfile(os.path.join(core.SERVICES, service + '.patch')):
+                report(ERROR, f'mod.json: there is no engine service "{service}" in {core.SERVICES}')
+        if mod.has_code and not meta.get('chronicle'):
+            report(WARN, f'mod.json: no "chronicle" - say which Chronicle its code is made for ("{_chronicle(mgr)[:7]}")')
     installed = {m.id for m in mgr.mods()}
-    for key in ('requires', 'load_after', 'incompatible'):
+    for key in ('requires', 'optional', 'load_after', 'incompatible'):
         for other in _names(meta, key):
             if other == mod.id:
                 report(ERROR, f'mod.json: "{key}" names the mod itself')
@@ -275,6 +498,8 @@ def check_mod(mgr, mod):
     # data: files laid over the game's
     base = mgr.base_data
     data_files = mod.data_files()
+    if any('/' not in r and r.lower().endswith('.models.json') for r in data_files) and 'added_models' not in _names(meta, 'services'):
+        report(ERROR, 'data/*.models.json adds models, which the game reads only with "services": ["added_models"] in mod.json')
     replaced = added = 0
     upscaled = False
     for rel in data_files:
@@ -308,6 +533,10 @@ def check_mod(mgr, mod):
         elif low.endswith('.scn') and os.path.isfile(game) and os.path.getsize(p) != os.path.getsize(game):
             report(ERROR, f'data/{rel}: a room/town file must keep the game\'s size ({os.path.getsize(game)} bytes); '
                           'edit it with the World Editor or the in-game editor (F5)')
+    bigger = bigger_pictures(base, mod) if 'HD Texture Loader' not in _names(meta, 'requires') else []
+    if bigger:
+        report(ERROR, f'{len(bigger)} picture(s) of its own are bigger than the game takes (data/{bigger[0]}): the game stops '
+                      'when it loads one without the HD Texture Loader mod - add "requires": ["HD Texture Loader"] to mod.json')
     if upscaled and 'HD Texture Loader' not in _names(meta, 'requires') and mod.id != 'HD Texture Loader':
         report(WARN, 'has pictures bigger than the game\'s: they need the HD Texture Loader mod - add '
                      '"requires": ["HD Texture Loader"] to mod.json')
@@ -371,47 +600,32 @@ def check_mod(mgr, mod):
             if unknown:
                 report(WARN, f'lang/{lf}: {len(unknown)} message id(s) the game does not have, e.g. "{unknown[0]}"')
 
-    # code: the mod's source files, then its patches one after another, as a build puts them on, over the mods it requires
-    under = _required_source(mgr, mod)
-    mine = {rel: core.read_text(os.path.join(mod.source_dir, *rel.split('/'))) for rel in mod.source_files()}
-    for pf in mod.patch_files():
-        name = os.path.basename(pf)
-        try:
-            with open(pf, encoding='utf-8', errors='surrogateescape') as f:
-                parsed = core.parse_patch(f.read())
-        except core.PatchError as e:
-            report(ERROR, f'patches/{name}: {e}')
-            continue
-        if not parsed:
-            report(ERROR, f'patches/{name}: has no changes in it')
-            continue
-        for old, new, hunks in parsed:
-            rel = core.strip_prefix(new) or core.strip_prefix(old)
-            if core.strip_prefix(new) is None:
-                mine[rel] = None
-                continue
-            new_file = core.strip_prefix(old) is None
-            text = '' if new_file else mine[rel] if rel in mine else under[rel] if rel in under else clean_source(mgr, rel)
-            if text is None:
-                report(ERROR, f'patches/{name}: changes {rel}, which is not in the game\'s source')
-                continue
-            try:
-                mine[rel] = core.apply_hunks(text, hunks, f'patches/{name} / {rel}')
-            except core.PatchError as e:
-                report(ERROR, f'{e} - against the original source')
+    # code: put on the original source in memory as a build does: with what it requires, then with each other mod too
+    mods = {m.id: m for m in mgr.mods()}
+    if mod.has_code:
+        cache = {}
+
+        def read_base(rel):
+            if rel not in cache:
+                cache[rel] = clean_source(mgr, rel)
+            return cache[rel]
+        alone = mgr.with_requirements([mod.id])
+        doubts = []
+        _, problems = apply_in_memory([mods[i] for i in alone], read_base, doubts)
+        for p in doubts:
+            if p.startswith(mod.name + ' / '):
+                report(ERROR, p)
+        for p in problems:
+            report(ERROR, f'{p} - ' + ('with only the mods it requires' if len(alone) > 1 else 'against the original source'))
+        for other in mods.values() if not problems else []:
+            both = mgr.with_requirements([mod.id, other.id])
+            if other.has_code and other.id not in alone and not any(b in both for i in both for b in _names(mods[i].meta, 'incompatible')):
+                for p in apply_in_memory([mods[i] for i in both], read_base)[1]:
+                    report(ERROR, f'together with {other.name}: {p}')
     with_dir = os.path.join(mod.patch_dir, 'with')
-    installed = {m.id for m in mgr.mods()}
-    for other, pf in mod.compat_patches(set(os.listdir(with_dir)) if os.path.isdir(with_dir) else set()):
-        name = f'patches/with/{other}/{os.path.basename(pf)}'
-        try:
-            parsed = core.parse_patch(core.read_text(pf))
-        except core.PatchError as e:
-            report(ERROR, f'{name}: {e}')
-            continue
-        if not parsed:
-            report(ERROR, f'{name}: has no changes in it')
-        elif other not in installed:
-            report(INFO, f'{name}: the mod "{other}" is not installed, so it is skipped')
+    for other in sorted(os.listdir(with_dir)) if os.path.isdir(with_dir) else []:
+        if other not in installed:
+            report(INFO, f'patches/with/{other}: that mod is not installed, so it is skipped')
     for rel in mod.source_files():
         if clean_source(mgr, rel) is not None:
             report(INFO, f'source/{rel} replaces a whole game file: other mods\' patches to it will not apply')
@@ -461,8 +675,8 @@ def pack_mod(mgr, mod, zip_path):
 # ---------------------------------------------------------------- do the code mods go on together?
 
 def mod_sets(mgr):
-    """[(label, [mods in load order])] worth trying: every code mod together, each alone, and all but each one - with
-    whatever they require, and never two that are incompatible."""
+    """[(label, [mods])] worth trying: every code mod together, each alone, all but each one, every two and the built-in
+    profiles - with whatever they require, and never two that are incompatible."""
     mods = [m for m in mgr.mods() if m.has_code]
     by_id = {m.id: m for m in mgr.mods()}
     order = sorted_order(mgr)
@@ -498,49 +712,49 @@ def mod_sets(mgr):
     for m in mods:
         if m.id in everything:
             add(f'all but {m.name}', {i for i in everything if m.id not in closure({i})})
+    for name in BUILT_IN:
+        add(f'the profile {name}', profile_mods(mgr, name)[0])
+    for i, a in enumerate(mods):
+        for b in mods[i + 1:]:
+            add(f'{a.name} + {b.name}', closure({a.id, b.id}))
     return sets
 
 
-def apply_in_memory(mods, read_base):
-    """Puts mods' source files and patches (then their compatibility patches) on the original source the way a build
-    does, without touching the disk. -> ({rel: text}, [problems])."""
+def apply_in_memory(mods, read_base, doubts=None):
+    """Puts the mods (and the services they use) on the original source the way a build does, without touching the
+    disk. -> ({rel: text}, [problems]). doubts: see core.apply_hunks."""
     files, problems = {}, []
-    enabled = {m.id for m in mods}
 
     def get(rel):
         if rel not in files:
             files[rel] = read_base(rel)
         return files[rel]
-
-    def put(m, pf):
+    for m, what, f, rel in core.code_steps(mods):
+        if what == 'source':
+            files[rel] = core.read_text(f)
+            continue
+        who = f'{m.name} / {os.path.relpath(f, m.patch_dir)}' if m else f'Shared service / {os.path.basename(f)}'
         try:
-            parsed = core.parse_patch(core.read_text(pf) or '')
+            parsed = core.parse_patch(core.read_text(f) or '')
         except core.PatchError as e:
-            problems.append(f'{m.name} / {os.path.basename(pf)}: {e}')
-            return
+            problems.append(f'{who}: {e}')
+            continue
+        if not parsed:
+            problems.append(f'{who}: has no changes in it')
         for old, new, hunks in parsed:
             o, n = core.strip_prefix(old), core.strip_prefix(new)
             rel = n or o
-            label = f'{m.name} / {os.path.relpath(pf, m.patch_dir)} / {rel}'
             if n is None:
                 files[rel] = None
                 continue
             text = '' if o is None else get(rel)
             if text is None:
-                problems.append(f'{label}: file not found in the source')
+                problems.append(f'{who} / {rel}: file not found in the source')
                 continue
             try:
-                files[rel] = core.apply_hunks(text, hunks, label)
+                files[rel] = core.apply_hunks(text, hunks, f'{who} / {rel}', doubts)
             except core.PatchError as e:
                 problems.append(str(e))
-    for m in mods:
-        for rel in m.source_files():
-            files[rel] = core.read_text(os.path.join(m.source_dir, *rel.split('/')))
-        for pf in m.patch_files():
-            put(m, pf)
-    for m in mods:
-        for _, pf in m.compat_patches(enabled):
-            put(m, pf)
     return files, problems
 
 
@@ -552,13 +766,19 @@ def test_mods(mgr, base=None, log=print):
     else:
         mgr.reload_state(('touched', 'code_sig'))
         read_base = lambda rel: clean_source(mgr, rel)  # noqa: E731
-    bad = 0
+    read_base = functools.lru_cache(None)(read_base)
+    bad = pairs = 0
     for label, mods in mod_sets(mgr):
         _, problems = apply_in_memory(mods, read_base)
-        log(f'{"ok  " if not problems else "FAIL"} {label} ({len(mods)} mod(s))')
+        if ' + ' in label and not problems:
+            pairs += 1                       # (hundreds: only counted)
+        else:
+            log(f'{"ok  " if not problems else "FAIL"} {label} ({len(mods)} mod(s))')
         for p in problems:
             log(f'       {p}')
         bad += bool(problems)
+    if pairs:
+        log(f'ok   {pairs} pairs of mods')
     return bad
 
 
@@ -771,26 +991,14 @@ def _expected(mgr, rel, text=_CLEAN):
     Given `text`, the mods go on that instead of the original (PatchError if one doesn't fit)."""
     if text is _CLEAN:
         text = clean_source(mgr, rel)
-    mods = mgr.enabled_mods()
-    enabled = {m.id for m in mods}
-
-    def put(text, pf):
-        with open(pf, encoding='utf-8', errors='surrogateescape') as f:
-            for old, new, hunks in core.parse_patch(f.read()):
-                o, n = core.strip_prefix(old), core.strip_prefix(new)
-                if (n or o) == rel:
-                    text = None if n is None else core.apply_hunks('' if o is None else (text or ''), hunks, rel)
-        return text
-    for m in mods:
-        if rel in m.source_files():
-            with open(os.path.join(m.source_dir, *rel.split('/')), encoding='utf-8', errors='surrogateescape',
-                      newline='') as f:
-                text = f.read()
-        for pf in m.patch_files():
-            text = put(text, pf)
-    for m in mods:  # compatibility patches go on last, as apply_code puts them
-        for _, pf in m.compat_patches(enabled):
-            text = put(text, pf)
+    for _, what, f, to in core.code_steps(mgr.enabled_mods()):
+        if what == 'source':
+            text = core.read_text(f) if to == rel else text
+            continue
+        for old, new, hunks in core.parse_patch(core.read_text(f)):
+            o, n = core.strip_prefix(old), core.strip_prefix(new)
+            if (n or o) == rel:
+                text = None if n is None else core.apply_hunks('' if o is None else (text or ''), hunks, rel)
     return text
 
 
@@ -854,9 +1062,18 @@ def _capture_edits(mgr, mod, files):
         path = os.path.join(mod.patch_dir, f'{stamp}-{n}.patch')
     with open(path, 'w', encoding='utf-8', errors='surrogateescape', newline='\n') as f:
         f.write(''.join(text))
-    if used_by:  # the patch was made on top of those mods' changes
+    if used_by:  # the patch was made on top of those mods' changes: needed only if it does not go on without them
         meta = meta_of(mod) or {'name': mod.name, 'version': '1.0'}
-        meta['requires'] = sorted(set(_names(meta, 'requires')) | used_by)
+        mods = {m.id: m for m in mgr.mods()}
+        own = mgr.with_requirements([mod.id])
+        needed = {u for u in used_by - own if apply_in_memory(
+            [mods[i] for i in (own | mgr.with_requirements(used_by)) if u not in mgr.with_requirements([i])],
+            lambda rel: clean_source(mgr, rel))[1]}
+        if needed:
+            meta['requires'] = sorted(set(_names(meta, 'requires')) | needed)
+        if used_by - needed - own:
+            meta['load_after'] = sorted(set(_names(meta, 'load_after')) | (used_by - needed - own))
+        used_by = needed
         with open(os.path.join(mod.folder, 'mod.json'), 'w', encoding='utf-8') as f:
             json.dump(meta, f, indent=2)
     on = mod.id in mgr.state['enabled']
@@ -926,16 +1143,198 @@ def explain_log(mgr, text):
 
 # ---------------------------------------------------------------- self-check
 
+_ERROR_AT = re.compile(r'((?:port|tools)[\\/][^:\n]*?\.(?:cpp|cc|c|hpp|h|inl|glsl|vert|frag|comp)):(\d+)(?::\d+)?: (?:fatal )?error: (.*)|'
+                       r'(?:lld|ld)[^\n]*?error: (?:undefined symbol|duplicate symbol): ([^\n]+)')
+
+
+def blame_errors(mgr, text):
+    """['file:line: what the compiler says   <- the mods that wrote that line (or else change that file)'] of a build's output."""
+    mods = [m for m in mgr.enabled_mods() if m.has_code]
+    owns, adds = {}, {}                      # file -> mods that change it; (file, line of text) -> mods that add it
+    for m in mods:
+        for rel in m.source_files():
+            owns.setdefault(rel, []).append(m.name)
+        for pf in m.patch_files() + [p for _, p in m.compat_patches({x.id: x for x in mods})]:
+            for old, new, hunks in core.parse_patch(core.read_text(pf) or ''):
+                rel = core.strip_prefix(new)
+                if rel and m.name not in owns.setdefault(rel, []):
+                    owns[rel].append(m.name)
+                for tag, line in (x for _, body in hunks for x in body):
+                    if tag == '+' and line.strip():
+                        adds.setdefault((rel, line.strip()), set()).add(m.name)
+    out = []
+    for at in _ERROR_AT.finditer(text):
+        rel = (at.group(1) or '').replace('\\', '/')
+        if rel:
+            lines = (core.read_text(mgr._src(rel)) or '').splitlines()
+            n = int(at.group(2))
+            who = sorted(adds.get((rel, lines[n - 1].strip()), ())) if 0 < n <= len(lines) else []
+            said = f'{rel}:{n}: {at.group(3).strip()}'
+            who = who or owns.get(rel, [])
+        else:
+            said = at.group(4).strip()
+            word = re.findall(r'\w+', said.split('(')[0])[-1:]
+            said = 'not found, or there twice: ' + said
+            who = [m.name for m in mods if word and any(re.search(rf'\b{word[0]}\b', core.read_text(f) or '') for f in
+                   m.patch_files() + [os.path.join(m.source_dir, r) for r in m.source_files()])]
+        line = said + (f'   <- {", ".join(who)}' if who else '')
+        if line not in out:
+            out.append(line)
+    return out
+
+
+def blame_build(mgr, since):
+    """blame_errors of the build that began at time `since`, from the build's own log; [] when it left none."""
+    log = os.path.join(os.path.dirname(mgr.exe), 'build.log')
+    if not os.path.isfile(log) or os.path.getmtime(log) < since - 2:
+        return []
+    with open(log, encoding='utf-8', errors='replace') as f:
+        return blame_errors(mgr, f.read())[:12]
+
+
+def _check_rules():
+    """Requirements, versions, order, profiles, a broken build, kept settings: on small made-up mods."""
+    import tempfile
+    ok = core.version_ok
+    assert ok('0.7.6', '>=0.7') and not ok('0.7.6', '>=0.7, <0.7.6') and ok('1', '=1.0') and ok('', '') and not ok('', '>=1')
+    line = [f'int l{i};\n' for i in range(40)]
+    with tempfile.TemporaryDirectory() as t:
+        mgr = core.Manager(os.path.join(t, 'MM'), log=lambda *a: None) if os.makedirs(os.path.join(t, 'MM')) is None else None
+        chron = os.path.join(t, 'Chronicle')
+        mgr.settings.update(chronicle=chron, mods=os.path.join(t, 'mods'))
+        for d in ('port/src', 'port/run/data', f'port/build/{core.CONFIG}'):
+            os.makedirs(os.path.join(chron, *d.split('/')))
+        src, exe = os.path.join(chron, 'port', 'src', 'x.cpp'), mgr.exe
+
+        def write(p, text):
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, 'w', newline='') as f:
+                f.write(text)
+        write(os.path.join(chron, 'build.bat'), '')
+        write(src, ''.join(line))
+        write(os.path.join(chron, 'port', 'run', 'data', 'pic.txt'), 'game')
+
+        def mod(mid, at=None, text='', data=None, **meta):
+            d = os.path.join(t, 'mods', mid)
+            write(os.path.join(d, 'mod.json'), json.dumps({'name': mid, 'version': '1.0', **meta}))
+            if at is not None:
+                write(os.path.join(d, 'patches', 'p.patch'), _diff('port/src/x.cpp', ''.join(line), ''.join(line[:at] + [text + '\n'] + line[at:])))
+            if data:
+                write(os.path.join(d, 'data', 'pic.txt'), data)
+        mod('Zoo', 10, 'int zoo;', tags=['fix'], multiplayer='all')
+        mod('App', 20, 'int app;', data='app', requires=['Zoo'], versions={'Zoo': '>=1'}, tags=['gameplay'])
+        mod('Old', 30, 'int old;', requires=['Zoo'], versions={'Zoo': '>=2'})
+        mod('Pic', data='pic', tags=['graphics'], multiplayer='client')
+        # on brings what it needs, off takes what needs it
+        assert mgr.set_enabled('App', True) == ['Zoo'] and not order_problems(mgr)
+        assert mgr.set_enabled('Zoo', False) == ['App'] and mgr.state['enabled'] == []
+        # a version that does not fit stops the build before anything is written
+        mgr.set_enabled('Old', True)
+        try:
+            mgr.apply_code()
+            raise AssertionError('built with a requirement of the wrong version')
+        except core.PatchError as e:
+            assert 'Zoo' in str(e) and core.read_text(src) == ''.join(line)
+        # the same mods give the same source whatever the list's order
+        texts = set()
+        for order in (['Zoo', 'App', 'Pic', 'Old'], ['Pic', 'App', 'Old', 'Zoo']):
+            mgr.state['order'] = order
+            mgr.set_selection({'Zoo', 'App', 'Pic'})
+            mgr.apply_code()
+            texts.add((core.read_text(src), tuple(m for m in mgr.code_signature() if '|' not in m)))
+        assert len(texts) == 1, texts
+
+        # a build that fails is not taken for a finished one; neither is another program in its place
+        def building(code, text='x'):
+            def run(args, cwd):
+                write(os.path.join(os.path.dirname(exe), 'build.log'),
+                      f'{chron}/port/src/x.cpp:12:1: error: no such thing\n' if code else '')
+                if not code:
+                    write(exe, text)
+                return code
+            return run
+        assert mgr.needs_build()
+        mgr.build(building(0))
+        assert not mgr.needs_build() and not mgr.wrong_build()
+        mgr.set_enabled('App', False)
+        assert 'App is off now' in mgr.wrong_build()
+        assert mgr.apply_code() is True
+        try:
+            mgr.build(building(1))
+            raise AssertionError('a failed build passed')
+        except core.PatchError as e:
+            assert 'x.cpp:12' in str(e), e
+        assert mgr.apply_code() is False and mgr.needs_build() and 'did not finish' in mgr.wrong_build()
+        mgr.build(building(0, 'yy'))
+        assert not mgr.needs_build()
+        write(exe, 'someone else\'s')
+        assert mgr.needs_build()
+        assert 'Zoo' in blame_errors(mgr, f'D:/x/port/src/x.cpp:{11}:1: error: bad')[0]
+
+        # profiles: exactly their mods; vanilla is the original source and data
+        assert profile_mods(mgr, 'Vanilla')[0] == set() and profile_mods(mgr, 'Expanded')[0] == {'Zoo', 'App'}
+        assert profile_mods(mgr, 'Multiplayer')[0] == {'Zoo', 'Pic'} and current_profile(mgr) == 'Remastered'
+        mgr.set_selection({'Pic'})
+        save_profile(mgr, 'Mine')
+        for name in ('Expanded', 'Vanilla'):
+            use_profile(mgr, name)
+            mgr.apply_code()
+            assert current_profile(mgr) == name and mgr.deploy_content() == (mgr.modded_data if name == 'Expanded' else mgr.base_data)
+        assert core.read_text(src) == ''.join(line) and not mgr.state['touched']
+        assert use_profile(mgr, 'Mine') == [] and mgr.state['enabled'] == ['Pic'] and current_profile(mgr) == 'Mine'
+        assert core.read_text(os.path.join(mgr.deploy_content(), 'pic.txt')) == 'pic'
+        assert core.read_text(os.path.join(mgr.base_data, 'pic.txt')) == 'game'
+        mgr.set_selection({'Pic', 'App', 'Zoo'})
+        assert [x[0] for x in shared_files(mgr)] == [WARN], shared_files(mgr)
+        told = '\n'.join(describe(mgr, {m.id: m for m in mgr.mods()}['App']))
+        assert 'Needs: Zoo (on)' in told and 'Shares 1 file(s) with Pic' in told, told
+
+        # settings of a mod that is off come back; saves are copied before they are played with other mods
+        save = os.path.join(mgr.run_dir, 'save')
+        cfg = os.path.join(save, 'config.json')
+        write(cfg, '{"video": {"width": 5, "mod_row": true}}')
+        mgr._keep_settings(cfg)
+        write(cfg, '{"video": {"width": 6}}')
+        mgr._keep_settings(cfg)
+        assert _json(cfg) == {'video': {'width': 6, 'mod_row': True}}, _json(cfg)
+        write(os.path.join(save, 'saves', '1', 'save.dat'), 'progress')
+        mgr._keep_saves(save)
+        assert not os.path.isdir(os.path.join(mgr.run_dir, 'save_backups'))
+        mgr.set_selection(set())
+        mgr._keep_saves(save)
+        kept = os.path.join(mgr.run_dir, 'save_backups')
+        assert core.read_text(os.path.join(kept, os.listdir(kept)[0], 'saves', '1', 'save.dat')) == 'progress'
+
+
 def _self_check():
     import tempfile
+    import threading
     # a hand edit round-trips through a patch
     before = 'int a;\nint b;\nint c;\nint d;\n'
     after = 'int a;\nint b2;\nint c;\nint d;\nint e;\n'
     parsed = core.parse_patch(_diff('port/src/x.cpp', before, after))
     assert core.apply_hunks(before, parsed[0][2], 'x') == after
     assert core.apply_hunks(before.replace('\n', '\r\n'), parsed[0][2], 'x') == after.replace('\n', '\r\n')
+    doubts = []                              # a change that fits in two places is told, not guessed at
+    core.apply_hunks('a\nb\nc\na\nb\n', [(1, [(' ', 'a'), ('+', 'x'), (' ', 'b')])], 'x', doubts)
+    core.apply_hunks(before, parsed[0][2], 'x', doubts)
+    assert len(doubts) == 1 and 'line 4' in doubts[0], doubts
     new_file = core.parse_patch(_diff('port/src/new.cpp', None, 'x\n'))
     assert core.strip_prefix(new_file[0][0]) is None and core.apply_hunks('', new_file[0][2], 'n') == 'x\n'
+    with tempfile.TemporaryDirectory() as t:  # a file a patch makes is not the game's own, though a past build noted it so
+        class Home(core.Manager):
+            chronicle = t
+
+            def __init__(self):
+                self.home, self.pristine, self.log = t, os.path.join(t, 'backup'), print
+                self.state = {'touched': {'new.cpp': {'existed': True, 'after': None}}}
+        with open(os.path.join(t, 'new.cpp'), 'w') as f:
+            f.write('left behind\n')
+        with open(os.path.join(t, 'p.patch'), 'w') as f:
+            f.write('--- /dev/null\n+++ b/new.cpp\n@@ -0,0 +1,1 @@\n+mod\n')
+        home = Home()
+        home._apply_patch_file(type('M', (), {'name': 'm'}), os.path.join(t, 'p.patch'))
+        assert home.state['touched']['new.cpp']['existed'] is False
     with tempfile.TemporaryDirectory() as t:  # grass.json: a typo'd field and a text number are caught
         g, said = os.path.join(t, 'grass.json'), []
         with open(g, 'w') as f:
@@ -985,6 +1384,7 @@ def _self_check():
         assert said[0].startswith('FAIL every code mod') and 'Q / p.patch' in said[1], said
         assert said[2:] == ['ok   P alone (1 mod(s))', 'ok   Q alone (1 mod(s))'], said  # "all but P" is Q alone
 
+    _check_rules()
     with tempfile.TemporaryDirectory() as t:
         home = os.path.join(t, 'ModManager')
         os.makedirs(home)
@@ -1007,10 +1407,12 @@ def _self_check():
         os.makedirs(mods, exist_ok=True)
         a = os.path.join(mods, 'A')
         png(os.path.join(a, 'data', 'textures', 'a.png'), 256, 128)
-        json.dump({'name': 'A', 'version': '1', 'requires': ['B']}, open(os.path.join(a, 'mod.json'), 'w'))
+        with open(os.path.join(a, 'mod.json'), 'w') as f:
+            json.dump({'name': 'A', 'version': '1', 'requires': ['B']}, f)
         b = os.path.join(mods, 'B')
         png(os.path.join(b, 'data', 'textures', 'a.png'), 100, 32)
-        json.dump({'name': 'B', 'version': '1', 'incompatible': ['C']}, open(os.path.join(b, 'mod.json'), 'w'))
+        with open(os.path.join(b, 'mod.json'), 'w') as f:
+            json.dump({'name': 'B', 'version': '1', 'incompatible': ['C']}, f)
         os.makedirs(os.path.join(mods, 'C'))
         ms = {m.id: m for m in mgr.mods()}
         ca = check_mod(mgr, ms['A'])
@@ -1019,7 +1421,8 @@ def _self_check():
         assert any(lv == ERROR and '100x32' in m for lv, m in check_mod(mgr, ms['B']))
         mgr.state['enabled'] = ['A', 'C', 'B']
         probs = order_problems(mgr)
-        assert any('below "B"' in m for _, _, m in probs) and any('together with "C"' in m for _, _, m in probs), probs
+        assert [m.id for m in mgr.mods()] == ['B', 'A', 'C'], mgr.state['order']  # A requires B: the list puts it below
+        assert any('together with "C"' in m for _, _, m in probs), probs
         assert sorted_order(mgr).index('B') < sorted_order(mgr).index('A')
         try:
             pack_mod(mgr, ms['B'], os.path.join(t, 'b.zip'))
@@ -1150,6 +1553,17 @@ def _self_check():
         mgr.state['enabled'] = ['A']
         found = explain_log(mgr, 'ok\ntexture: baked asset resolution failed for textures/a.png: dimensions differ\n')
         assert found == [(2, found[0][1], ['A'])], found
+    with tempfile.TemporaryDirectory() as d:     # saving while another program has the file open
+        for n in ('settings.json', 'state.json'):
+            with open(os.path.join(d, n), 'w') as f:
+                f.write('{}')
+        m = core.Manager(d, log=lambda s: None)
+        reader = open(os.path.join(d, 'state.json'))
+        threading.Timer(0.3, reader.close).start()
+        m.state['order'] = ['X']
+        m.save()
+        with open(os.path.join(d, 'state.json'), encoding='utf-8') as f:
+            assert json.load(f)['order'] == ['X']
     print('modkit self-check ok')
 
 

@@ -1,0 +1,47 @@
+--- a/tools/kazarov/include/audio/sequencer.hpp
++++ b/tools/kazarov/include/audio/sequencer.hpp
+@@ -55,6 +55,9 @@
+     // Sequence ticks dispatched since the rewind, loops included.
+     std::uint64_t Tick() const { return tick_; }
+ 
++    // The song's ticks per beat.
++    int Division() const { return division_; }
++
+     void SetTraceName(int port) { trace_port_ = port; }
+ 
+ private:
+--- a/tools/kazarov/include/audio/mixer.hpp
++++ b/tools/kazarov/include/audio/mixer.hpp
+@@ -63,6 +63,10 @@
+     void Stop(int port);
+ 
+     bool IsPlaying(int port) const;
++
++    // Where the sequence on port is, ticks played (loops included), ticks per beat and microseconds
++    // per beat; false when it plays none.
++    bool SongClock(int port, std::uint64_t &ticks, int &division, std::uint32_t &tempo) const;
+ 
+     // 0 to 256, 256 at full scale.
+     void SetVolume(int port, int volume);
+--- a/tools/kazarov/src/cpp/audio/mixer.cpp
++++ b/tools/kazarov/src/cpp/audio/mixer.cpp
+@@ -748,4 +748,19 @@
+     return *mixer;
+ }
+ 
++bool Mixer::SongClock(int port, std::uint64_t &ticks, int &division, std::uint32_t &tempo) const {
++    if (!ValidPort(port)) {
++        return false;
++    }
++    std::lock_guard lock(mutex_);
++    const Sequencer &sequencer = ports_[port].sequencer;
++    if (ports_[port].stream != nullptr || !sequencer.Playing()) {
++        return false;
++    }
++    ticks = sequencer.Tick();
++    division = sequencer.Division();
++    tempo = sequencer.Tempo();
++    return division > 0 && tempo > 0;
++}
++
+ } // namespace audio

@@ -1,0 +1,161 @@
+diff --git a/port/include/game/edit.hpp b/port/include/game/edit.hpp
+--- a/port/include/game/edit.hpp
++++ b/port/include/game/edit.hpp
+@@ -476,6 +476,22 @@
+ int EdInitMenu(int mode);
+ 
+ /**
++ * What edit.cpp keeps of the one menu a script opens: which it is, its opening's frames, what it may use.
++ */
++struct EdScriptMenu {
++    int frames = 0;
++    int kind = 0;
++    int use_item = -1;
++    int name_chara = 0;
++    int items[32] = {};
++};
++
++/**
++ * Modded co-op: trades the kept menu for another player's (coop_scriptmenu.cpp).
++ */
++void EdTradeScriptMenu(EdScriptMenu &menu);
++
++/**
+  * Completes editor-menu initialization once its resources are ready.
+  */
+ int EdInitModeFinish(CCamera *camera, CTexture *texture);
+diff --git a/port/src/game/edit.cpp b/port/src/game/edit.cpp
+--- a/port/src/game/edit.cpp
++++ b/port/src/game/edit.cpp
+@@ -1964,6 +1964,15 @@
+     shop_no = shop;
+ }
+ 
++// Modded co-op: each player's event opens menus of its own (coop-eventslots), so what is kept here of one is traded in for its steps.
++void EdTradeScriptMenu(EdScriptMenu &menu) {
++    std::swap(init_menu_cnt, menu.frames);
++    std::swap(menu_mode, menu.kind);
++    std::swap(use_item, menu.use_item);
++    std::swap(name_reg_chara, menu.name_chara);
++    std::swap_ranges(use_item_list.begin(), use_item_list.end(), menu.items);
++}
++
+ int EdInitMenu(int mode) {
+     menu_mode = mode;
+     init_menu_cnt = 0;
+diff --git a/port/src/game/editloop3.cpp b/port/src/game/editloop3.cpp
+--- a/port/src/game/editloop3.cpp
++++ b/port/src/game/editloop3.cpp
+@@ -92,6 +92,7 @@
+ void  CoopTownFootHeardEnd();
+ bool  CoopTownVillagersKeptAll(); // coop-drawwrite: linked, every villager kept whatever the detail setting (port/src/coop/coop_town.cpp)
+ void CoopScriptMenuOpens(int kind); // coop-scriptmenus: the script's menus on the opener's copy alone (port/src/coop/coop_scriptmenu.cpp)
++int  CoopScriptMenuBegin(int kind);
+ int  CoopScriptMenuInit(dc::game::CCamera *camera);
+ int  CoopScriptMenuStep();
+ int  CoopScriptMenuResult(int here);
+@@ -9240,7 +9241,7 @@
+             menu_mode_status = 0;
+             CoopScriptMenuOpens(menu_mode); // coop-scriptmenus: whose it is, on every copy
+ 
+-            if (EdInitMenu(menu_mode) == 0) {
++            if (CoopScriptMenuBegin(menu_mode) == 0) {
+                 menu_mode = ED_MENU_NONE;
+                 CoopScriptMenuOver();
+             }
+diff --git a/port/src/coop/coop_scriptmenu.hpp b/port/src/coop/coop_scriptmenu.hpp
+--- a/port/src/coop/coop_scriptmenu.hpp
++++ b/port/src/coop/coop_scriptmenu.hpp
+@@ -8,6 +8,7 @@
+ class CCamera;
+ 
+ void CoopScriptMenuOpens(int kind);       // every copy, as the script asks for its menu (ED_MENU_*): whose it is
++int  CoopScriptMenuBegin(int kind);       // every copy: EdInitMenu, on what that player's menu keeps
+ int  CoopScriptMenuInit(CCamera *camera); // every copy, its opening's frames: true on the fourth
+ int  CoopScriptMenuStep();                // every copy, each tick it is open: true on the tick it ends
+ int  CoopScriptMenuResult(int here);      // the result the script gets (here: retail's own)
+diff --git a/port/src/coop/coop_scriptmenu.cpp b/port/src/coop/coop_scriptmenu.cpp
+--- a/port/src/coop/coop_scriptmenu.cpp
++++ b/port/src/coop/coop_scriptmenu.cpp
+@@ -92,6 +92,7 @@
+     bool          watch_done = false; // its own step finished (it only draws from there till the end command)
+     int           watch_draws = 0;    // the draws it showed (the rows' line)
+     short         watch_names[6][32]{}; // the scratch names its keys write (the save's stay the opener's pokes' alone)
++    EdScriptMenu  own{};          // Modded co-op: what edit.cpp keeps of it (one for all in retail), traded in for its steps
+     CGamePad      pad{};          // the opener's copy: the menu's own pad (its menu mode and repeats never in the game's)
+     InputPadState before{};
+ };
+@@ -153,6 +154,21 @@
+         g_menu.before = now;
+     }
+ }
++
++// Modded co-op: a local menu's own settings in edit.cpp for this scope. Another player's event can open or step a menu meanwhile: with one
++// set for everyone, player 2's fishing exchange opening made player 1's open bait window step as an exchange it never loaded (the crash of 12-17).
++struct MenuIn {
++    EdScriptMenu *own;
++    explicit MenuIn(ScriptMenu &menu) : own(menu.local ? &menu.own : nullptr) { Trade(); }
++    ~MenuIn() { Trade(); }
++    void Trade() {
++        if (own != nullptr) {
++            EdTradeScriptMenu(*own);
++        }
++    }
++    MenuIn(const MenuIn &) = delete;
++    MenuIn &operator=(const MenuIn &) = delete;
++};
+ 
+ struct PadIn {
+     PadIn() { std::swap(GamePad, g_menu.pad); }
+@@ -228,6 +244,19 @@
+     std::fflush(stderr);
+ }
+ 
++// Every copy: retail's EdInitMenu, on this player's own settings: what their script has just set (the items it asks for, whose name).
++int CoopScriptMenuBegin(int kind) {
++    ScriptMenu &menu = g_menu;
++
++    if (menu.local) {
++        EdTradeScriptMenu(menu.own);
++        EdScriptMenu as_set = menu.own;
++        EdTradeScriptMenu(as_set); // (the game's as they were, the menu's a copy of them)
++    }
++    MenuIn own(menu);
++    return EdInitMenu(kind);
++}
++
+ // Every copy, the opening's frames: true on the fourth (retail's EdInitModeFinish). The opener's copy makes it.
+ int CoopScriptMenuInit(CCamera *camera) {
+     if (!g_menu.local) {
+@@ -242,6 +271,7 @@
+             FeedPad();
+             DrawRng rng;
+             PadIn   pad;
++            MenuIn  own(g_menu);
+             SoundOwner sound(g_menu.owner);
+             const int finished = EdInitModeFinish(camera, TexManager.GetTexture(const_cast<char *>("frame_image"), -1));
+ 
+@@ -263,6 +293,7 @@
+     SoundOwner     sound(g_menu.owner);
+     DrawRng        rng;
+     PadIn          pad;
++    MenuIn         own(g_menu);
+     FullMenuWritesBegin(true); // (its opening's writes too)
+     const int finished = EdInitModeFinish(camera, TexManager.GetTexture(const_cast<char *>("frame_image"), -1));
+     FullMenuWritesEnd();
+@@ -356,6 +387,7 @@
+         SoundOwner     sound(g_menu.owner);
+         DrawRng        rng;
+         PadIn          pad;
++        MenuIn         own(g_menu);
+         const int      jump_before = MenuMapJumpMode;
+ 
+         EdDrawOffAll(); // (the menu covers this copy's screen alone: the flag only MainDraw reads)
+@@ -483,6 +515,7 @@
+         return;
+     }
+     menu->local = true;
++    EdTradeScriptMenu(menu->own); // (what edit.cpp kept of it goes with it)
+     menu->pad = GamePad; // (its menu mode and repeats, as retail's step left them)
+     menu->before = InputPadState{};
+     NetplayMenuPad(coop::PlayerFromWire(menu->owner), menu->before);

@@ -401,6 +401,8 @@ def check(data, mod_dir):
         game = game_model(data, rel)
         if not os.path.isfile(game):  # a model the mod adds under a new name (its <name>.models.json indexes it)
             game = game_model(os.path.join(mod_dir, 'data'), rel)
+        if not os.path.isfile(game):  # an outfit (Avatars mod): looks/<id>/ and the game's own path
+            game = game_model(data, re.sub(r'^looks/[^/]+/', '', rel))
         if not os.path.isfile(game):
             out.append(('error', f'{rel}: the game has no model {os.path.basename(game)} there to replace objects of'))
             continue
