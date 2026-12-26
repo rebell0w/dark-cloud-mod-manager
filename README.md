@@ -1,5 +1,7 @@
 # Dark Cloud Mod Manager
 
+**[Join the Discord](https://discord.gg/QbbnSPR5p)** for help, news and people to play with.
+
 Tools for modding the Chronicle PC port of Dark Cloud: the **Mod Manager** (turn mods on/off,
 build and play), the **Creation Kit** (items, shops, enemies, text), the **World Editor** (dungeon
 floors, towns) and the shader pack installer.
